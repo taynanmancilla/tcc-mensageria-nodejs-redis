@@ -3,6 +3,14 @@ import { performance } from 'node:perf_hooks';
 import { connect, getClient } from '../common/redis.js';
 import { startMetricsServer, messageLatency, messagesReceived, messagesRedelivered, messagesSent, messagesLost, messagesDuplicate, messagesDeliveredUnprocessed, messagesUnreconciled } from '../common/metrics.js';
 import { Ledger, buildRunId, reconcileP2P, reconcilePubSub } from '../common/dedup.js';
+import {
+  createQueueMetrics,
+  measureRedisClockOffset,
+  recordInitialQueueTime,
+  recordRecoveryQueueTime,
+  formatClockCalibration,
+  hostNowMs,
+} from '../common/queue-time.js';
 import { produce } from '../p2p/producer.js';
 import { setupGroup, consume } from '../p2p/consumer.js';
 import { publish } from '../pubsub/publisher.js';
@@ -46,6 +54,18 @@ function finishP2PReconciliation(scenarioId, { sent, groupLedger, abandonedLedge
     messagesUnreconciled.inc({ model: 'p2p', scenario: scenarioId }, rec.unreconciled);
   }
   return rec;
+}
+
+// Serializa os acumuladores de tempo em fila para o resultado da corrida.
+// Permite reportar contagem, média, mínimo e máximo por execução SEM depender
+// de consulta posterior ao Prometheus; percentis continuam vindo do histograma.
+function summarizeQueueMetrics(queueMetrics) {
+  if (!queueMetrics) return null;
+  return {
+    initial: queueMetrics.initial.summary(),
+    recovery: queueMetrics.recovery.summary(),
+    clock: queueMetrics.clock,
+  };
 }
 
 // Fecha o balanço do Pub/Sub por assinante. O denominador agregado é a
@@ -117,6 +137,10 @@ async function runP2P(client, scenario, { totalMessages, timeoutMs, runId }) {
   // processamento (C5). Diagnóstico do caminho de falha, fora do balanço.
   const abandonedLedger = new Ledger(`abandonadas:${group}`);
 
+  // Tempo em fila: acumuladores por perna e calibração do desvio host↔Redis.
+  // Exclusivo do P2P — runPubSub() não cria nem recebe esta estrutura.
+  const queueMetrics = createQueueMetrics(id);
+
   const workerLabel = numConsumers === 1 ? '1 worker' : `${numConsumers} workers`;
   const producerPrefix = numProducers > 1 ? `${numProducers} producers → ` : '';
   console.log(`\n[P2P] Iniciando — ${totalMessages} msgs a ${rate} msg/s por ${duration}s | ${producerPrefix}${workerLabel}`);
@@ -125,11 +149,16 @@ async function runP2P(client, scenario, { totalMessages, timeoutMs, runId }) {
   await client.del(stream);
   await setupGroup(client, stream, group);
 
+  // Medida ANTES da carga, com o enlace ocioso: o round-trip mínimo aqui é o
+  // menor possível, e com ele a menor incerteza sobre o desvio de relógio.
+  queueMetrics.clock = await measureRedisClockOffset(client);
+  console.log(`[p2p] relógio — ${formatClockCalibration(queueMetrics.clock)}`);
+
   if (numConsumers === 1 && numProducers === 1) {
     // Single-producer, single-consumer path — delegates entirely to produce()/consume() (C1 behavior preserved)
     const [sentP2P, receivedP2P] = await Promise.all([
       produce(client, stream, totalMessages, { rate, scenario: id, messageSize, runId, emitterId: 'producer-1' }),
-      consume(client, stream, group, 'worker-1', totalMessages, { scenario: id, timeoutMs, ledger: groupLedger }),
+      consume(client, stream, group, 'worker-1', totalMessages, { scenario: id, timeoutMs, ledger: groupLedger, queueMetrics }),
     ]);
 
     const elapsed = ((Date.now() - wallStart) / 1000).toFixed(2);
@@ -140,6 +169,7 @@ async function runP2P(client, scenario, { totalMessages, timeoutMs, runId }) {
       received: receivedP2P,
       elapsed,
       reconciliation: finishP2PReconciliation(id, { sent: sentP2P, groupLedger, abandonedLedger }),
+      queueTime: summarizeQueueMetrics(queueMetrics),
     };
   }
 
@@ -167,7 +197,7 @@ async function runP2P(client, scenario, { totalMessages, timeoutMs, runId }) {
   let recoveryTask = Promise.resolve(0);
 
   if (numConsumers === 1) {
-    consumerTasks = [consume(client, stream, group, 'worker-1', totalMessages, { scenario: id, timeoutMs, ledger: groupLedger })];
+    consumerTasks = [consume(client, stream, group, 'worker-1', totalMessages, { scenario: id, timeoutMs, ledger: groupLedger, queueMetrics })];
   } else {
     workerNames = Array.from({ length: numConsumers }, (_, i) => `worker-${i + 1}`);
     const sharedState = { total: 0, target: totalMessages };
@@ -183,15 +213,15 @@ async function runP2P(client, scenario, { totalMessages, timeoutMs, runId }) {
       const recoverAtMs = wallStart + (scenario.failureAt + scenario.failureDuration) * 1000;
 
       consumerTasks = [
-        runFailingWorker(client, stream, group, workerNames[0], id, sharedState, logEvery, timeoutMs, failAtMs, groupLedger, abandonedLedger),
+        runFailingWorker(client, stream, group, workerNames[0], id, sharedState, logEvery, timeoutMs, failAtMs, groupLedger, abandonedLedger, queueMetrics),
         ...workerNames.slice(1).map(name =>
-          runWorker(client, stream, group, name, id, sharedState, logEvery, timeoutMs, groupLedger),
+          runWorker(client, stream, group, name, id, sharedState, logEvery, timeoutMs, groupLedger, queueMetrics),
         ),
       ];
-      recoveryTask = recoverPendingMessages(client, stream, group, workerNames[1], id, sharedState, recoverAtMs, groupLedger);
+      recoveryTask = recoverPendingMessages(client, stream, group, workerNames[1], id, sharedState, recoverAtMs, groupLedger, queueMetrics);
     } else {
       consumerTasks = workerNames.map(name =>
-        runWorker(client, stream, group, name, id, sharedState, logEvery, timeoutMs, groupLedger),
+        runWorker(client, stream, group, name, id, sharedState, logEvery, timeoutMs, groupLedger, queueMetrics),
       );
     }
   }
@@ -228,13 +258,14 @@ async function runP2P(client, scenario, { totalMessages, timeoutMs, runId }) {
     abandonedLedger,
     lost: result.lost ?? 0,
   });
+  result.queueTime = summarizeQueueMetrics(queueMetrics);
   return result;
 }
 
 // Worker coroutine for multi-consumer P2P.
 // Uses a shared mutable object so all workers stop as soon as the aggregate
 // received count reaches the target — avoiding individual-count deadlocks.
-async function runWorker(client, streamName, groupName, workerName, scenario, sharedState, logEvery, timeoutMs, ledger = null) {
+async function runWorker(client, streamName, groupName, workerName, scenario, sharedState, logEvery, timeoutMs, ledger = null, queueMetrics = null) {
   const workerClient = client.duplicate();
   await workerClient.connect();
 
@@ -259,14 +290,21 @@ async function runWorker(client, streamName, groupName, workerName, scenario, sh
 
       for (const { messages } of results) {
         for (const { id, message } of messages) {
+          // Marco de início do processamento, no relógio do host (sub-ms).
+          const processingStartMs = hostNowMs();
           const data = JSON.parse(message.payload);
           const latencySeconds = (performance.now() - data.timestamp) / 1000;
 
           messageLatency.observe({ model: 'p2p', scenario }, latencySeconds);
           messagesReceived.inc({ model: 'p2p', scenario });
           // Processamento registrado — evento deduplicado no escopo do grupo.
-          if (ledger && !ledger.record(data.mid)) {
+          const firstProcessing = ledger ? ledger.record(data.mid) : true;
+          if (!firstProcessing) {
             messagesDuplicate.inc({ model: 'p2p', scenario });
+          }
+          // Espera inicial só no PRIMEIRO processamento observado.
+          if (firstProcessing) {
+            recordInitialQueueTime(queueMetrics, id, processingStartMs);
           }
           await workerClient.xAck(streamName, groupName, id);
 
@@ -294,7 +332,7 @@ async function runWorker(client, streamName, groupName, workerName, scenario, sh
 // without ACKing it — leaving it pending in the group's PEL — and disconnects,
 // simulating a crash mid-processing. Never increments messagesReceived/latency
 // for the abandoned batch: those messages only count once recovered.
-async function runFailingWorker(client, streamName, groupName, workerName, scenario, sharedState, logEvery, timeoutMs, failAtMs, ledger = null, abandonedLedger = null) {
+async function runFailingWorker(client, streamName, groupName, workerName, scenario, sharedState, logEvery, timeoutMs, failAtMs, ledger = null, abandonedLedger = null, queueMetrics = null) {
   const workerClient = client.duplicate();
   await workerClient.connect();
 
@@ -337,14 +375,21 @@ async function runFailingWorker(client, streamName, groupName, workerName, scena
 
       for (const { messages } of results) {
         for (const { id, message } of messages) {
+          // Marco de início do processamento, no relógio do host (sub-ms).
+          const processingStartMs = hostNowMs();
           const data = JSON.parse(message.payload);
           const latencySeconds = (performance.now() - data.timestamp) / 1000;
 
           messageLatency.observe({ model: 'p2p', scenario }, latencySeconds);
           messagesReceived.inc({ model: 'p2p', scenario });
           // Processamento registrado — evento deduplicado no escopo do grupo.
-          if (ledger && !ledger.record(data.mid)) {
+          const firstProcessing = ledger ? ledger.record(data.mid) : true;
+          if (!firstProcessing) {
             messagesDuplicate.inc({ model: 'p2p', scenario });
+          }
+          // Espera inicial só no PRIMEIRO processamento observado.
+          if (firstProcessing) {
+            recordInitialQueueTime(queueMetrics, id, processingStartMs);
           }
           await workerClient.xAck(streamName, groupName, id);
 
@@ -374,7 +419,7 @@ async function runFailingWorker(client, streamName, groupName, workerName, scena
 // reassigning it to a healthy worker's consumer identity and ACKing it. A single
 // sweep is enough — the abandoned batch is bounded by XREADGROUP's own COUNT (10),
 // never by the full failure window's message volume (unlike Pub/Sub's loss).
-async function recoverPendingMessages(client, streamName, groupName, recoveryConsumer, scenario, sharedState, recoverAtMs, ledger = null) {
+async function recoverPendingMessages(client, streamName, groupName, recoveryConsumer, scenario, sharedState, recoverAtMs, ledger = null, queueMetrics = null) {
   const recoveryClient = client.duplicate();
   await recoveryClient.connect();
 
@@ -398,6 +443,7 @@ async function recoverPendingMessages(client, streamName, groupName, recoveryCon
       if (!entry) continue; // tombstoned entry (deleted from the stream) — nothing to recover
 
       const { id, message } = entry;
+      const processingStartMs = hostNowMs();
       const data = JSON.parse(message.payload);
       const latencySeconds = (performance.now() - data.timestamp) / 1000;
 
@@ -410,6 +456,11 @@ async function recoverPendingMessages(client, streamName, groupName, recoveryCon
       if (ledger && !ledger.record(data.mid)) {
         messagesDuplicate.inc({ model: 'p2p', scenario });
       }
+      // Tudo que passa pelo XAUTOCLAIM vai para o histograma de recuperação,
+      // NUNCA para o de espera inicial — mesmo sendo o primeiro processamento
+      // deste mid. Misturar os dois contaminaria a espera inicial com a janela
+      // de falha artificial.
+      recordRecoveryQueueTime(queueMetrics, id, processingStartMs);
       await recoveryClient.xAck(streamName, groupName, id);
 
       recovered++;
@@ -628,6 +679,42 @@ async function runPublisher(client, channel, count, rate, scenario, messageSize,
 
 // Resumo de reconciliação. Usa sempre grandezas de mesmo denominador e nunca
 // reclassifica saldo residual como perda. Se a conta não fecha, diz isso.
+// Resumo do tempo em fila, impresso só para o P2P. Mantém espera inicial e
+// recuperação em blocos separados e sempre mostra a calibração de relógio, para
+// que o erro sistemático da subtração entre dois relógios possa ser limitado.
+export function printQueueTime(r) {
+  const q = r.queueTime;
+  if (!q) return;
+
+  const ms = (s) => (s === null || s === undefined ? '—' : `${(s * 1000).toFixed(3)}ms`);
+
+  console.log('         --- tempo em fila (P2P/Streams) ---');
+  console.log(`         ${formatClockCalibration(q.clock)}`);
+
+  const i = q.initial;
+  console.log(`         espera inicial: ${i.count} amostras | média ${ms(i.meanSeconds)} | mín ${ms(i.minSeconds)} | máx ${ms(i.maxSeconds)}`);
+  if (i.negatives > 0) {
+    console.log(`           *** ${i.negatives} amostra(s) NEGATIVA(S) descartada(s) do histograma (pior: ${ms(i.worstNegativeSeconds)}) — desvio de relógio, não espera ***`);
+  }
+  if (i.invalid > 0) {
+    console.log(`           ${i.invalid} amostra(s) descartada(s) por ID de entrada ilegível`);
+  }
+
+  const rec = q.recovery;
+  if (rec.count > 0 || rec.negatives > 0 || rec.invalid > 0) {
+    console.log(`         até recuperação (XAUTOCLAIM): ${rec.count} amostras | média ${ms(rec.meanSeconds)} | mín ${ms(rec.minSeconds)} | máx ${ms(rec.maxSeconds)}`);
+    if (rec.negatives > 0) {
+      console.log(`           *** ${rec.negatives} amostra(s) NEGATIVA(S) descartada(s) (pior: ${ms(rec.worstNegativeSeconds)}) ***`);
+    }
+    if (rec.invalid > 0) {
+      console.log(`           ${rec.invalid} amostra(s) descartada(s) por ID de entrada ilegível`);
+    }
+  }
+
+  console.log('         nota: t_inserção vem do ID do stream (relógio do Redis, truncado a 1ms,');
+  console.log('               o que superestima a espera em até 1ms); t_processamento vem do host.');
+}
+
 // Exportada só para ser testada diretamente (tests/dedup.test.js) — nenhuma
 // chamada interna muda, continua usada por printSummary() como antes.
 export function printReconciliation(r) {
@@ -737,6 +824,8 @@ function printSummary(results) {
       console.log(`         após reconexão: ${r.receivedAfterReconnect} msgs recebidas`);
     }
     printReconciliation(r);
+    // Só imprime algo quando r.queueTime existe, isto é, apenas para o P2P.
+    printQueueTime(r);
   }
 
   console.log('');

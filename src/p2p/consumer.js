@@ -1,5 +1,6 @@
 import { performance } from 'node:perf_hooks';
 import { messagesReceived, messageLatency, messagesDuplicate } from '../common/metrics.js';
+import { recordInitialQueueTime, hostNowMs } from '../common/queue-time.js';
 
 export async function setupGroup(client, streamName, groupName) {
   try {
@@ -14,6 +15,7 @@ export async function consume(mainClient, streamName, groupName, consumerName, e
     scenario  = 'prototype',
     timeoutMs = 0,
     ledger    = null,
+    queueMetrics = null,
   } = opts;
 
   // XREADGROUP BLOCK retém a conexão TCP no servidor por até o timeout definido.
@@ -45,14 +47,23 @@ export async function consume(mainClient, streamName, groupName, consumerName, e
 
       for (const { messages } of results) {
         for (const { id, message } of messages) {
+          // Marco de início do processamento, no relógio do host (sub-ms). Lido
+          // antes do parse porque desserializar o payload já é processamento.
+          const processingStartMs = hostNowMs();
           const data = JSON.parse(message.payload);
           const latencySeconds = (performance.now() - data.timestamp) / 1000;
 
           messageLatency.observe({ model: 'p2p', scenario }, latencySeconds);
           messagesReceived.inc({ model: 'p2p', scenario });
           // Processamento registrado — é este o evento deduplicado, no escopo do grupo.
-          if (ledger && !ledger.record(data.mid)) {
+          const firstProcessing = ledger ? ledger.record(data.mid) : true;
+          if (!firstProcessing) {
             messagesDuplicate.inc({ model: 'p2p', scenario });
+          }
+          // Espera inicial só no PRIMEIRO processamento: um reprocessamento não
+          // é uma nova primeira observação.
+          if (firstProcessing) {
+            recordInitialQueueTime(queueMetrics, id, processingStartMs);
           }
           await client.xAck(streamName, groupName, id);
 

@@ -69,6 +69,37 @@ export const messagesUnreconciled = new Counter({
   registers: [registry],
 });
 
+// --- Tempo de permanência em fila (exclusivo do P2P / Redis Streams) ---
+// Medido entre a inserção confirmada no stream (prefixo em ms do ID da entrada,
+// relógio do Redis) e o início do processamento (Date.now(), relógio do host).
+// NÃO é a latência ponta a ponta de tcc_message_latency_seconds, que parte do
+// instante de envio no produtor e cujo significado permanece inalterado.
+// O rótulo model é sempre 'p2p': Pub/Sub não tem fila persistente nem carimbo
+// de ingestão exposto, e nenhum caminho do código observa estes histogramas
+// para outro modelo.
+export const queueTimeInitial = new Histogram({
+  name: 'tcc_queue_time_seconds',
+  help: 'Tempo em fila inicial (P2P/Streams): da inserção confirmada no stream até o início do PRIMEIRO processamento observado. Exclui mensagens recuperadas via XAUTOCLAIM.',
+  labelNames: ['model', 'scenario'],
+  buckets: [0.0005, 0.001, 0.002, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10],
+  registers: [registry],
+});
+
+export const queueTimeToRecovery = new Histogram({
+  name: 'tcc_queue_time_to_recovery_seconds',
+  help: 'Tempo da inserção confirmada no stream até o processamento via XAUTOCLAIM após falha simulada (P2P/Streams). Histograma separado da espera inicial — as duas distribuições nunca se misturam.',
+  labelNames: ['model', 'scenario'],
+  buckets: [0.5, 1, 2.5, 5, 10, 15, 20, 30, 45, 60, 120],
+  registers: [registry],
+});
+
+export const queueTimeNegativeSamples = new Counter({
+  name: 'tcc_queue_time_negative_samples_total',
+  help: 'Amostras de tempo em fila descartadas por serem negativas (desvio entre o relógio do Redis e o do host). Nunca observadas nos histogramas, sempre contadas aqui.',
+  labelNames: ['model', 'scenario'],
+  registers: [registry],
+});
+
 // --- Profundidade de fila ---
 export const queueDepth = new Gauge({
   name: 'tcc_queue_depth',
