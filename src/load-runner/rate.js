@@ -17,9 +17,11 @@ export async function* rateTicker(rate, totalCount) {
 
 // Builds a padding string so the JSON payload approximates messageSize bytes.
 // Uses a sample payload to estimate base overhead; not exact byte-for-byte.
-export function buildPadding(messageSize) {
+// O mid faz parte do payload, então entra na amostra: sem isso, o tamanho real
+// passaria a exceder o messageSize declarado no cenário.
+export function buildPadding(messageSize, sampleMid = '') {
   if (!messageSize) return '';
-  const sampleJson = JSON.stringify({ seq: 9999, timestamp: 99999.999, p: '' });
+  const sampleJson = JSON.stringify({ mid: sampleMid, seq: 9999, timestamp: 99999.999, p: '' });
   const paddingSize = Math.max(0, messageSize - sampleJson.length);
   return 'x'.repeat(paddingSize);
 }

@@ -1,10 +1,11 @@
 import { performance } from 'node:perf_hooks';
-import { messagesReceived, messageLatency } from '../common/metrics.js';
+import { messagesReceived, messageLatency, messagesDuplicate } from '../common/metrics.js';
 
 export async function subscribe(mainClient, channel, expectedCount, opts = {}) {
   const {
     scenario  = 'prototype',
     timeoutMs = 0,
+    ledger    = null,
   } = opts;
 
   const sub = mainClient.duplicate();
@@ -31,6 +32,11 @@ export async function subscribe(mainClient, channel, expectedCount, opts = {}) {
 
     messageLatency.observe({ model: 'pubsub', scenario }, latencySeconds);
     messagesReceived.inc({ model: 'pubsub', scenario });
+    // Escopo do assinante: o mesmo mid chegando a outro assinante é fan-out e
+    // tem ledger próprio. Repetição aqui é entrega repetida ao MESMO assinante.
+    if (ledger && !ledger.record(data.mid)) {
+      messagesDuplicate.inc({ model: 'pubsub', scenario });
+    }
 
     received++;
 

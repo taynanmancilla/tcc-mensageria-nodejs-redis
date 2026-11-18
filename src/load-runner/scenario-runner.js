@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
 import { connect, getClient } from '../common/redis.js';
-import { startMetricsServer, messageLatency, messagesReceived, messagesRedelivered, messagesSent, messagesLost } from '../common/metrics.js';
+import { startMetricsServer, messageLatency, messagesReceived, messagesRedelivered, messagesSent, messagesLost, messagesDuplicate, messagesDeliveredUnprocessed, messagesUnreconciled } from '../common/metrics.js';
+import { Ledger, buildRunId, reconcileP2P, reconcilePubSub } from '../common/dedup.js';
 import { produce } from '../p2p/producer.js';
 import { setupGroup, consume } from '../p2p/consumer.js';
 import { publish } from '../pubsub/publisher.js';
@@ -26,11 +27,44 @@ async function readCounterValue(counter, labels) {
   return entry ? entry.value : 0;
 }
 
+// Fecha o balanço do P2P e publica o saldo não reconciliado. Saldo negativo
+// (mais IDs únicos que enviadas) é anomalia: o Prometheus não aceita contador
+// negativo, então ele aparece apenas no resumo — nunca é silenciado nem zerado.
+function finishP2PReconciliation(scenarioId, { sent, groupLedger, abandonedLedger, lost = 0 }) {
+  const rec = reconcileP2P({
+    sent,
+    processed: groupLedger.events,
+    unique: groupLedger.unique,
+    repeats: groupLedger.repeats,
+    lost,
+    missingId: groupLedger.missingId,
+    abandonedDeliveries: abandonedLedger.events,
+    abandonedUnique: abandonedLedger.unique,
+    repeatedIds: groupLedger.repeatedIds,
+  });
+  if (rec.unreconciled > 0) {
+    messagesUnreconciled.inc({ model: 'p2p', scenario: scenarioId }, rec.unreconciled);
+  }
+  return rec;
+}
+
+// Fecha o balanço do Pub/Sub por assinante. O denominador agregado é a
+// oportunidade de entrega (publicadas × assinantes), nunca publicadas sozinhas.
+function finishPubSubReconciliation(scenarioId, { published, subscribers }) {
+  const rec = reconcilePubSub({ published, subscribers });
+  const residual = rec.perSubscriber.reduce((sum, s) => sum + Math.max(0, s.unreconciled), 0);
+  if (residual > 0) {
+    messagesUnreconciled.inc({ model: 'pubsub', scenario: scenarioId }, residual);
+  }
+  return rec;
+}
+
 export async function runScenario(scenarioId) {
   const raw = readFileSync(`experiments/scenarios/${scenarioId}.json`, 'utf-8');
   const scenario = JSON.parse(raw);
 
   const { id, name, model, rate, duration, messageSize } = scenario;
+  const runId = buildRunId();
   const totalMessages = rate * duration;
   const timeoutMs = Math.ceil(duration * 1.5 * 1000);
 
@@ -44,6 +78,7 @@ export async function runScenario(scenarioId) {
   console.log(`Total msgs:  ${totalMessages} por modelo`);
   console.log(`MessageSize: ~${messageSize} bytes`);
   console.log(`Modelo:      ${model}`);
+  console.log(`Run ID:      ${runId}`);
   if ((scenario.consumers ?? 1) > 1) console.log(`Consumers:   ${scenario.consumers}`);
   if ((scenario.subscribers ?? 1) > 1) console.log(`Subscribers: ${scenario.subscribers}`);
   console.log(sep);
@@ -55,11 +90,11 @@ export async function runScenario(scenarioId) {
   const results = {};
 
   if (model === 'p2p' || model === 'both') {
-    results.p2p = await runP2P(client, scenario, { totalMessages, timeoutMs });
+    results.p2p = await runP2P(client, scenario, { totalMessages, timeoutMs, runId });
   }
 
   if (model === 'pubsub' || model === 'both') {
-    results.pubsub = await runPubSub(client, scenario, { totalMessages, timeoutMs });
+    results.pubsub = await runPubSub(client, scenario, { totalMessages, timeoutMs, runId });
   }
 
   printSummary(results);
@@ -67,12 +102,20 @@ export async function runScenario(scenarioId) {
   return { server };
 }
 
-async function runP2P(client, scenario, { totalMessages, timeoutMs }) {
+async function runP2P(client, scenario, { totalMessages, timeoutMs, runId }) {
   const { id, rate, duration, messageSize } = scenario;
   const numConsumers = scenario.consumers ?? 1;
   const numProducers = scenario.producers ?? 1;
   const stream = `tcc:p2p:${id}`;
   const group  = `${id}-group`;
+
+  // Escopo de deduplicação do P2P: o grupo de consumidores. Um mid processado
+  // por worker-1 e depois por worker-2 do mesmo grupo é processamento repetido,
+  // independentemente de qual worker registrou primeiro.
+  const groupLedger = new Ledger(`grupo:${group}`);
+  // Entregues ao código consumidor via XREADGROUP e abandonadas ANTES do
+  // processamento (C5). Diagnóstico do caminho de falha, fora do balanço.
+  const abandonedLedger = new Ledger(`abandonadas:${group}`);
 
   const workerLabel = numConsumers === 1 ? '1 worker' : `${numConsumers} workers`;
   const producerPrefix = numProducers > 1 ? `${numProducers} producers → ` : '';
@@ -85,14 +128,19 @@ async function runP2P(client, scenario, { totalMessages, timeoutMs }) {
   if (numConsumers === 1 && numProducers === 1) {
     // Single-producer, single-consumer path — delegates entirely to produce()/consume() (C1 behavior preserved)
     const [sentP2P, receivedP2P] = await Promise.all([
-      produce(client, stream, totalMessages, { rate, scenario: id, messageSize }),
-      consume(client, stream, group, 'worker-1', totalMessages, { scenario: id, timeoutMs }),
+      produce(client, stream, totalMessages, { rate, scenario: id, messageSize, runId, emitterId: 'producer-1' }),
+      consume(client, stream, group, 'worker-1', totalMessages, { scenario: id, timeoutMs, ledger: groupLedger }),
     ]);
 
     const elapsed = ((Date.now() - wallStart) / 1000).toFixed(2);
     console.log(`[P2P] Concluído — ${sentP2P} enviadas | ${receivedP2P} recebidas | ${elapsed}s`);
 
-    return { sent: sentP2P, received: receivedP2P, elapsed };
+    return {
+      sent: sentP2P,
+      received: receivedP2P,
+      elapsed,
+      reconciliation: finishP2PReconciliation(id, { sent: sentP2P, groupLedger, abandonedLedger }),
+    };
   }
 
   // Producer side — static split across N producers, no coordination needed
@@ -100,13 +148,13 @@ async function runP2P(client, scenario, { totalMessages, timeoutMs }) {
   let producerNames = null;
   let producerTasks;
   if (numProducers === 1) {
-    producerTasks = [produce(client, stream, totalMessages, { rate, scenario: id, messageSize })];
+    producerTasks = [produce(client, stream, totalMessages, { rate, scenario: id, messageSize, runId, emitterId: 'producer-1' })];
   } else {
     producerNames = Array.from({ length: numProducers }, (_, i) => `producer-${i + 1}`);
     const producerCounts = splitLoad(totalMessages, numProducers);
     const producerRate = rate / numProducers;
     producerTasks = producerNames.map((name, i) =>
-      runProducer(client, stream, producerCounts[i], producerRate, id, messageSize),
+      runProducer(client, stream, producerCounts[i], producerRate, id, messageSize, runId, name),
     );
   }
 
@@ -119,7 +167,7 @@ async function runP2P(client, scenario, { totalMessages, timeoutMs }) {
   let recoveryTask = Promise.resolve(0);
 
   if (numConsumers === 1) {
-    consumerTasks = [consume(client, stream, group, 'worker-1', totalMessages, { scenario: id, timeoutMs })];
+    consumerTasks = [consume(client, stream, group, 'worker-1', totalMessages, { scenario: id, timeoutMs, ledger: groupLedger })];
   } else {
     workerNames = Array.from({ length: numConsumers }, (_, i) => `worker-${i + 1}`);
     const sharedState = { total: 0, target: totalMessages };
@@ -135,15 +183,15 @@ async function runP2P(client, scenario, { totalMessages, timeoutMs }) {
       const recoverAtMs = wallStart + (scenario.failureAt + scenario.failureDuration) * 1000;
 
       consumerTasks = [
-        runFailingWorker(client, stream, group, workerNames[0], id, sharedState, logEvery, timeoutMs, failAtMs),
+        runFailingWorker(client, stream, group, workerNames[0], id, sharedState, logEvery, timeoutMs, failAtMs, groupLedger, abandonedLedger),
         ...workerNames.slice(1).map(name =>
-          runWorker(client, stream, group, name, id, sharedState, logEvery, timeoutMs),
+          runWorker(client, stream, group, name, id, sharedState, logEvery, timeoutMs, groupLedger),
         ),
       ];
-      recoveryTask = recoverPendingMessages(client, stream, group, workerNames[1], id, sharedState, recoverAtMs);
+      recoveryTask = recoverPendingMessages(client, stream, group, workerNames[1], id, sharedState, recoverAtMs, groupLedger);
     } else {
       consumerTasks = workerNames.map(name =>
-        runWorker(client, stream, group, name, id, sharedState, logEvery, timeoutMs),
+        runWorker(client, stream, group, name, id, sharedState, logEvery, timeoutMs, groupLedger),
       );
     }
   }
@@ -174,13 +222,19 @@ async function runP2P(client, scenario, { totalMessages, timeoutMs }) {
     result.pendingFinal = pendingSummary.pending;
     result.recoveredMessages = recoveredCount;
   }
+  result.reconciliation = finishP2PReconciliation(id, {
+    sent: sentP2P,
+    groupLedger,
+    abandonedLedger,
+    lost: result.lost ?? 0,
+  });
   return result;
 }
 
 // Worker coroutine for multi-consumer P2P.
 // Uses a shared mutable object so all workers stop as soon as the aggregate
 // received count reaches the target — avoiding individual-count deadlocks.
-async function runWorker(client, streamName, groupName, workerName, scenario, sharedState, logEvery, timeoutMs) {
+async function runWorker(client, streamName, groupName, workerName, scenario, sharedState, logEvery, timeoutMs, ledger = null) {
   const workerClient = client.duplicate();
   await workerClient.connect();
 
@@ -210,6 +264,10 @@ async function runWorker(client, streamName, groupName, workerName, scenario, sh
 
           messageLatency.observe({ model: 'p2p', scenario }, latencySeconds);
           messagesReceived.inc({ model: 'p2p', scenario });
+          // Processamento registrado — evento deduplicado no escopo do grupo.
+          if (ledger && !ledger.record(data.mid)) {
+            messagesDuplicate.inc({ model: 'p2p', scenario });
+          }
           await workerClient.xAck(streamName, groupName, id);
 
           received++;
@@ -236,7 +294,7 @@ async function runWorker(client, streamName, groupName, workerName, scenario, sh
 // without ACKing it — leaving it pending in the group's PEL — and disconnects,
 // simulating a crash mid-processing. Never increments messagesReceived/latency
 // for the abandoned batch: those messages only count once recovered.
-async function runFailingWorker(client, streamName, groupName, workerName, scenario, sharedState, logEvery, timeoutMs, failAtMs) {
+async function runFailingWorker(client, streamName, groupName, workerName, scenario, sharedState, logEvery, timeoutMs, failAtMs, ledger = null, abandonedLedger = null) {
   const workerClient = client.duplicate();
   await workerClient.connect();
 
@@ -260,7 +318,19 @@ async function runFailingWorker(client, streamName, groupName, workerName, scena
       if (!results) continue;
 
       if (Date.now() >= failAtMs) {
-        const abandoned = results.reduce((sum, { messages }) => sum + messages.length, 0);
+        // Entregue ao código consumidor, mas abandonado ANTES do processamento:
+        // nada é registrado no ledger do grupo, de modo que a recuperação
+        // posterior será o PRIMEIRO processamento destes mids — não repetição.
+        let abandoned = 0;
+        for (const { messages } of results) {
+          for (const { message } of messages) {
+            let mid;
+            try { mid = JSON.parse(message.payload).mid; } catch { mid = undefined; }
+            if (abandonedLedger) abandonedLedger.record(mid);
+            messagesDeliveredUnprocessed.inc({ model: 'p2p', scenario });
+            abandoned++;
+          }
+        }
         console.warn(`[p2p:${workerName}] falha simulada — abandonando lote de ${abandoned} mensagens sem XACK`);
         break;
       }
@@ -272,6 +342,10 @@ async function runFailingWorker(client, streamName, groupName, workerName, scena
 
           messageLatency.observe({ model: 'p2p', scenario }, latencySeconds);
           messagesReceived.inc({ model: 'p2p', scenario });
+          // Processamento registrado — evento deduplicado no escopo do grupo.
+          if (ledger && !ledger.record(data.mid)) {
+            messagesDuplicate.inc({ model: 'p2p', scenario });
+          }
           await workerClient.xAck(streamName, groupName, id);
 
           received++;
@@ -300,7 +374,7 @@ async function runFailingWorker(client, streamName, groupName, workerName, scena
 // reassigning it to a healthy worker's consumer identity and ACKing it. A single
 // sweep is enough — the abandoned batch is bounded by XREADGROUP's own COUNT (10),
 // never by the full failure window's message volume (unlike Pub/Sub's loss).
-async function recoverPendingMessages(client, streamName, groupName, recoveryConsumer, scenario, sharedState, recoverAtMs) {
+async function recoverPendingMessages(client, streamName, groupName, recoveryConsumer, scenario, sharedState, recoverAtMs, ledger = null) {
   const recoveryClient = client.duplicate();
   await recoveryClient.connect();
 
@@ -330,6 +404,12 @@ async function recoverPendingMessages(client, streamName, groupName, recoveryCon
       messageLatency.observe({ model: 'p2p', scenario }, latencySeconds);
       messagesReceived.inc({ model: 'p2p', scenario });
       messagesRedelivered.inc({ model: 'p2p', scenario });
+      // Recuperação via XAUTOCLAIM. Se este mid nunca tinha sido processado
+      // (abandono antes do processamento), este é o primeiro processamento. Se
+      // já tinha, é processamento repetido e conta como tal.
+      if (ledger && !ledger.record(data.mid)) {
+        messagesDuplicate.inc({ model: 'p2p', scenario });
+      }
       await recoveryClient.xAck(streamName, groupName, id);
 
       recovered++;
@@ -347,18 +427,18 @@ async function recoverPendingMessages(client, streamName, groupName, recoveryCon
 // Producer coroutine for multi-producer P2P.
 // Each producer gets a static, non-overlapping slice of totalMessages — no
 // coordination needed between producers, unlike the shared-target consumer side.
-async function runProducer(client, streamName, count, rate, scenario, messageSize) {
+async function runProducer(client, streamName, count, rate, scenario, messageSize, runId, emitterId) {
   const producerClient = client.duplicate();
   await producerClient.connect();
 
   try {
-    return await produce(producerClient, streamName, count, { rate, scenario, messageSize });
+    return await produce(producerClient, streamName, count, { rate, scenario, messageSize, runId, emitterId });
   } finally {
     await producerClient.quit();
   }
 }
 
-async function runPubSub(client, scenario, { totalMessages, timeoutMs }) {
+async function runPubSub(client, scenario, { totalMessages, timeoutMs, runId }) {
   const { id, rate, duration, messageSize } = scenario;
   const numSubscribers = scenario.subscribers ?? 1;
   const numPublishers = scenario.producers ?? 1;
@@ -374,20 +454,33 @@ async function runPubSub(client, scenario, { totalMessages, timeoutMs }) {
     // C5: dedicated path — a single subscriber is deliberately disconnected for
     // failureDuration seconds. C1/C3/C4 never set simulateFailure, so they never
     // reach this branch and the paths below remain completely unaffected.
-    return runPubSubWithFailure(client, scenario, { totalMessages, timeoutMs, channel, wallStart });
+    return runPubSubWithFailure(client, scenario, { totalMessages, timeoutMs, channel, wallStart, runId });
   }
+
+  // Escopo de deduplicação do Pub/Sub: o assinante. Um ledger por assinante —
+  // o mesmo mid chegando a assinantes diferentes é fan-out, nunca duplicação.
+  const subscriberLabels = Array.from({ length: numSubscribers }, (_, i) => `subscriber-${i + 1}`);
+  const subscriberLedgers = subscriberLabels.map((name) => new Ledger(`assinante:${name}`));
 
   if (numSubscribers === 1 && numPublishers === 1) {
     // Single-publisher, single-subscriber path — delegates entirely to subscribe()/publish() (C1 behavior preserved)
-    const { done, unsubscribe } = await subscribe(client, channel, totalMessages, { scenario: id, timeoutMs });
-    const sentPubSub = await publish(client, channel, totalMessages, { rate, scenario: id, messageSize });
+    const { done, unsubscribe } = await subscribe(client, channel, totalMessages, { scenario: id, timeoutMs, ledger: subscriberLedgers[0] });
+    const sentPubSub = await publish(client, channel, totalMessages, { rate, scenario: id, messageSize, runId, emitterId: 'publisher-1' });
     const receivedPubSub = await done;
     await unsubscribe();
 
     const elapsed = ((Date.now() - wallStart) / 1000).toFixed(2);
     console.log(`[Pub/Sub] Concluído — ${sentPubSub} enviadas | ${receivedPubSub} recebidas | ${elapsed}s`);
 
-    return { sent: sentPubSub, received: receivedPubSub, elapsed };
+    return {
+      sent: sentPubSub,
+      received: receivedPubSub,
+      elapsed,
+      reconciliation: finishPubSubReconciliation(id, {
+        published: sentPubSub,
+        subscribers: [{ name: subscriberLabels[0], ledger: subscriberLedgers[0] }],
+      }),
+    };
   }
 
   // Subscriber side — 1 or many (fan-out, C3 behavior preserved when numSubscribers > 1).
@@ -396,11 +489,11 @@ async function runPubSub(client, scenario, { totalMessages, timeoutMs }) {
   let subscriberNames = null;
   let subs;
   if (numSubscribers === 1) {
-    subs = [await subscribe(client, channel, totalMessages, { scenario: id, timeoutMs })];
+    subs = [await subscribe(client, channel, totalMessages, { scenario: id, timeoutMs, ledger: subscriberLedgers[0] })];
   } else {
-    subscriberNames = Array.from({ length: numSubscribers }, (_, i) => `subscriber-${i + 1}`);
+    subscriberNames = subscriberLabels;
     subs = await Promise.all(
-      subscriberNames.map(() => subscribe(client, channel, totalMessages, { scenario: id, timeoutMs })),
+      subscriberLabels.map((name, i) => subscribe(client, channel, totalMessages, { scenario: id, timeoutMs, ledger: subscriberLedgers[i] })),
     );
   }
 
@@ -409,13 +502,13 @@ async function runPubSub(client, scenario, { totalMessages, timeoutMs }) {
   let publisherNames = null;
   let publisherTasks;
   if (numPublishers === 1) {
-    publisherTasks = [publish(client, channel, totalMessages, { rate, scenario: id, messageSize })];
+    publisherTasks = [publish(client, channel, totalMessages, { rate, scenario: id, messageSize, runId, emitterId: 'publisher-1' })];
   } else {
     publisherNames = Array.from({ length: numPublishers }, (_, i) => `publisher-${i + 1}`);
     const publisherCounts = splitLoad(totalMessages, numPublishers);
     const publisherRate = rate / numPublishers;
     publisherTasks = publisherNames.map((name, i) =>
-      runPublisher(client, channel, publisherCounts[i], publisherRate, id, messageSize),
+      runPublisher(client, channel, publisherCounts[i], publisherRate, id, messageSize, runId, name),
     );
   }
 
@@ -440,6 +533,10 @@ async function runPubSub(client, scenario, { totalMessages, timeoutMs }) {
     result.subscribers = Object.fromEntries(subscriberNames.map((name, i) => [name, receivedCounts[i]]));
     result.expectedPerSubscriber = totalMessages;
   }
+  result.reconciliation = finishPubSubReconciliation(id, {
+    published: sentPubSub,
+    subscribers: subscriberLabels.map((name, i) => ({ name, ledger: subscriberLedgers[i] })),
+  });
   return result;
 }
 
@@ -453,15 +550,19 @@ async function runPubSub(client, scenario, { totalMessages, timeoutMs }) {
 // rate × failureDuration — subscribe()/publish() expose no API for in-progress
 // counts, so reading the already-exported Prometheus counters directly is how
 // this avoids touching subscriber.js/publisher.js.
-async function runPubSubWithFailure(client, scenario, { totalMessages, timeoutMs, channel, wallStart }) {
+async function runPubSubWithFailure(client, scenario, { totalMessages, timeoutMs, channel, wallStart, runId }) {
   const { id, rate, messageSize } = scenario;
+  // Um único assinante lógico que desconecta e reconecta: os dois subscribe()
+  // compartilham o MESMO ledger, senão a reconexão zeraria a identidade e a
+  // reconciliação por assinante perderia o sentido.
+  const subscriberLedger = new Ledger('assinante:subscriber-1');
   const failAtMs = wallStart + scenario.failureAt * 1000;
   const recoverAtMs = wallStart + (scenario.failureAt + scenario.failureDuration) * 1000;
 
   // Phase 1: subscribe before publish starts (same ordering guarantee as C1/C3/C4).
   // We never await its `done` — we deliberately disconnect before expectedCount.
-  const first = await subscribe(client, channel, totalMessages, { scenario: id, timeoutMs });
-  const sentPromise = publish(client, channel, totalMessages, { rate, scenario: id, messageSize });
+  const first = await subscribe(client, channel, totalMessages, { scenario: id, timeoutMs, ledger: subscriberLedger });
+  const sentPromise = publish(client, channel, totalMessages, { rate, scenario: id, messageSize, runId, emitterId: 'publisher-1' });
 
   const toFailMs = failAtMs - Date.now();
   if (toFailMs > 0) await new Promise((resolve) => setTimeout(resolve, toFailMs));
@@ -481,7 +582,7 @@ async function runPubSubWithFailure(client, scenario, { totalMessages, timeoutMs
 
   // Phase 2: fresh subscriber, expecting only what's left to be published from here on.
   const remainingAfterReconnect = Math.max(0, totalMessages - sentAtReconnect);
-  const second = await subscribe(client, channel, remainingAfterReconnect, { scenario: id, timeoutMs });
+  const second = await subscribe(client, channel, remainingAfterReconnect, { scenario: id, timeoutMs, ledger: subscriberLedger });
 
   const [sentPubSub, receivedAfterReconnect] = await Promise.all([sentPromise, second.done]);
   await second.unsubscribe();
@@ -502,20 +603,67 @@ async function runPubSubWithFailure(client, scenario, { totalMessages, timeoutMs
     receivedAfterReconnect,
     sentAtDisconnect,
     sentAtReconnect,
+    // A perda medida entra no balanço como grandeza própria. O saldo residual
+    // NÃO é reclassificado como perda por desconexão: ele aparece separado.
+    reconciliation: finishPubSubReconciliation(id, {
+      published: sentPubSub,
+      subscribers: [{ name: 'subscriber-1', ledger: subscriberLedger, lost }],
+    }),
   };
 }
 
 // Publisher coroutine for multi-publisher Pub/Sub.
 // Each publisher gets a static, non-overlapping slice of totalMessages — no
 // coordination needed between publishers, mirroring the P2P producer side.
-async function runPublisher(client, channel, count, rate, scenario, messageSize) {
+async function runPublisher(client, channel, count, rate, scenario, messageSize, runId, emitterId) {
   const publisherClient = client.duplicate();
   await publisherClient.connect();
 
   try {
-    return await publish(publisherClient, channel, count, { rate, scenario, messageSize });
+    return await publish(publisherClient, channel, count, { rate, scenario, messageSize, runId, emitterId });
   } finally {
     await publisherClient.quit();
+  }
+}
+
+// Resumo de reconciliação. Usa sempre grandezas de mesmo denominador e nunca
+// reclassifica saldo residual como perda. Se a conta não fecha, diz isso.
+// Exportada só para ser testada diretamente (tests/dedup.test.js) — nenhuma
+// chamada interna muda, continua usada por printSummary() como antes.
+export function printReconciliation(r) {
+  const rec = r.reconciliation;
+  if (!rec) return;
+
+  console.log('         --- reconciliação por identidade de mensagem ---');
+  if (rec.model === 'p2p') {
+    console.log(`         enviadas: ${rec.sent} | processamentos registrados: ${rec.processed} | IDs únicos: ${rec.unique} | processamentos repetidos: ${rec.repeats}`);
+    console.log(`         não reconciliadas: ${rec.unreconciled}  (enviadas - IDs únicos - perdas medidas: ${rec.sent} - ${rec.unique} - ${rec.lost})`);
+    if (rec.missingId > 0) {
+      console.log(`         sem identidade (mid ausente no payload): ${rec.missingId} — causa provável de inconsistência, não é perda`);
+    }
+    if (rec.abandonedDeliveries > 0) {
+      console.log(`         entregues sem processamento: ${rec.abandonedDeliveries} (${rec.abandonedUnique} IDs distintos) — diagnóstico, fora do balanço`);
+    }
+    if (rec.repeatedIds && rec.repeatedIds.length > 0) {
+      console.log(`         amostra de IDs repetidos: ${rec.repeatedIds.slice(0, 5).join(', ')}`);
+    }
+  } else {
+    console.log(`         publicadas: ${rec.published} | oportunidades de entrega: ${rec.deliveryOpportunities} (${rec.published} × ${rec.subscriberCount} assinante(s))`);
+    console.log(`         entregas registradas: ${rec.totalDeliveries} | entregas repetidas: ${rec.totalRepeats}`);
+    for (const s of rec.perSubscriber) {
+      console.log(`         ${s.name}: ${s.deliveries} entregas | IDs únicos: ${s.unique}/${rec.published} | repetidas: ${s.repeats} | perdas medidas: ${s.lost} | não reconciliadas: ${s.unreconciled}`);
+      if (s.missingId > 0) {
+        console.log(`                   sem identidade (mid ausente no payload): ${s.missingId} — causa provável de inconsistência, não é perda`);
+      }
+      // Amostra DESTE assinante apenas — nunca de outro, para não sugerir
+      // que uma entrega legítima de fan-out a outro assinante é duplicação.
+      if (s.repeatedIds && s.repeatedIds.length > 0) {
+        console.log(`                   amostra de IDs repetidos neste assinante: ${s.repeatedIds.slice(0, 5).join(', ')}`);
+      }
+    }
+  }
+  if (!rec.consistent) {
+    console.log('         *** INCONSISTÊNCIA: a conta não fechou — conferir antes de usar estes números ***');
   }
 }
 
@@ -548,6 +696,7 @@ function printSummary(results) {
         const pct = r.expectedPerSubscriber > 0 ? ((count / r.expectedPerSubscriber) * 100).toFixed(1) : '0.0';
         console.log(`         ${name}: ${count}/${r.expectedPerSubscriber} msgs (${pct}%)`);
       }
+      printReconciliation(r);
       continue;
     }
 
@@ -587,6 +736,7 @@ function printSummary(results) {
       console.log(`         antes da falha: ${r.receivedBeforeFailure} msgs recebidas`);
       console.log(`         após reconexão: ${r.receivedAfterReconnect} msgs recebidas`);
     }
+    printReconciliation(r);
   }
 
   console.log('');

@@ -11,6 +11,9 @@ experiments/results/**
 # Logs de implementação (notas internas de desenvolvimento)
 docs/implementation-log/
 
+# Rascunhos de seções da monografia (apoio local, ainda não revisados)
+docs/secoes-monografia/
+
 # Logs
 *.log
 logs/

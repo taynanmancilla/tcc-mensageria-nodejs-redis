@@ -1,5 +1,5 @@
 import { performance } from 'node:perf_hooks';
-import { messagesReceived, messageLatency } from '../common/metrics.js';
+import { messagesReceived, messageLatency, messagesDuplicate } from '../common/metrics.js';
 
 export async function setupGroup(client, streamName, groupName) {
   try {
@@ -13,6 +13,7 @@ export async function consume(mainClient, streamName, groupName, consumerName, e
   const {
     scenario  = 'prototype',
     timeoutMs = 0,
+    ledger    = null,
   } = opts;
 
   // XREADGROUP BLOCK retém a conexão TCP no servidor por até o timeout definido.
@@ -49,6 +50,10 @@ export async function consume(mainClient, streamName, groupName, consumerName, e
 
           messageLatency.observe({ model: 'p2p', scenario }, latencySeconds);
           messagesReceived.inc({ model: 'p2p', scenario });
+          // Processamento registrado — é este o evento deduplicado, no escopo do grupo.
+          if (ledger && !ledger.record(data.mid)) {
+            messagesDuplicate.inc({ model: 'p2p', scenario });
+          }
           await client.xAck(streamName, groupName, id);
 
           received++;

@@ -45,6 +45,30 @@ export const messagesRedelivered = new Counter({
   registers: [registry],
 });
 
+// --- Identidade de mensagem: repetição e reconciliação ---
+// Nenhum destes contadores recebe label de mensagem, worker ou assinante — o
+// detalhe por identidade fica no Ledger em memória e no resumo da execução.
+export const messagesDuplicate = new Counter({
+  name: 'tcc_messages_duplicate_total',
+  help: 'Repetições detectadas por identidade: P2P = processamento repetido no mesmo grupo de consumidores; Pub/Sub = entrega repetida ao mesmo assinante (fan-out nunca conta)',
+  labelNames: ['model', 'scenario'],
+  registers: [registry],
+});
+
+export const messagesDeliveredUnprocessed = new Counter({
+  name: 'tcc_messages_delivered_unprocessed_total',
+  help: 'Mensagens entregues ao código consumidor e abandonadas antes do processamento (P2P/Streams, falha simulada) — diagnóstico, fora do balanço',
+  labelNames: ['model', 'scenario'],
+  registers: [registry],
+});
+
+export const messagesUnreconciled = new Counter({
+  name: 'tcc_messages_unreconciled_total',
+  help: 'Saldo não reconciliado ao final da execução: enviadas menos IDs únicos menos perdas medidas',
+  labelNames: ['model', 'scenario'],
+  registers: [registry],
+});
+
 // --- Profundidade de fila ---
 export const queueDepth = new Gauge({
   name: 'tcc_queue_depth',
