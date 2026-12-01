@@ -1,0 +1,18 @@
+{
+  "id": "c4b-rajada-piloto",
+  "name": "C4B — Rajada (piloto reduzido)",
+  "description": "Piloto de validacao do mecanismo de rajada: mesmo payload e mesma topologia da configuracao oficial, com 1% do volume. Serve para verificar marcos, concorrencia limitada, reconciliacao e criterios de encerramento. NAO produz resultado para a monografia.",
+  "model": "both",
+  "pattern": "burst",
+  "messages": 1000,
+  "messageSize": 10240,
+  "producers": 3,
+  "consumers": 3,
+  "subscribers": 3,
+  "burstConcurrency": 32,
+  "burstReadBatch": 100,
+  "drainTimeoutMs": 60000,
+  "postEmissionQuietMs": 2000,
+  "simulateFailure": false,
+  "legDeadlineMs": 90000
+}

@@ -6,9 +6,15 @@ export async function subscribe(mainClient, channel, expectedCount, opts = {}) {
     scenario  = 'prototype',
     timeoutMs = 0,
     ledger    = null,
+    receptionMarks = null,
+    gate      = null,
+    // Handle de diagnóstico de conexão (src/common/connection.js). Sem ele, um
+    // 'error' neste cliente duplicado não teria listener e derrubaria o processo.
+    conn      = null,
   } = opts;
 
   const sub = mainClient.duplicate();
+  if (conn) conn.attach(sub);
   await sub.connect();
 
   const isPrototype = timeoutMs === 0;
@@ -27,6 +33,9 @@ export async function subscribe(mainClient, channel, expectedCount, opts = {}) {
   }
 
   await sub.subscribe(channel, (message) => {
+    // Entrega chegando depois do fechamento da perna não pode mexer em
+    // ledger, marcos nem métricas — o relatório já foi fechado.
+    if (gate && !gate.aberto) return;
     const data = JSON.parse(message);
     const latencySeconds = (performance.now() - data.timestamp) / 1000;
 
@@ -37,6 +46,13 @@ export async function subscribe(mainClient, channel, expectedCount, opts = {}) {
     if (ledger && !ledger.record(data.mid)) {
       messagesDuplicate.inc({ model: 'pubsub', scenario });
     }
+    // Marco de entrega observada (modo rajada). Opcional: o caminho cadenciado
+    // não passa este objeto e nada muda para ele.
+    if (receptionMarks) receptionMarks.mark();
+    // Uma entrega efetivamente processada é a ÚNICA evidência por assinante de
+    // que a assinatura voltou a funcionar após uma reconexão. O socket estar
+    // aberto não basta: isOpen/isReady voltam a true sem que isso prove entrega.
+    if (conn) conn.confirmFunctional('entrega-observada-no-callback');
 
     received++;
 
@@ -54,8 +70,20 @@ export async function subscribe(mainClient, channel, expectedCount, opts = {}) {
 
   const unsubscribe = async () => {
     if (timeoutHandle) clearTimeout(timeoutHandle);
-    await sub.unsubscribe(channel);
-    await sub.quit();
+    // Marca ANTES de fechar: distingue encerramento pedido pelo runner de
+    // queda real da conexão.
+    if (conn) conn.markIntentionalClose();
+    try {
+      await sub.unsubscribe(channel);
+    } catch (err) {
+      // Se a conexão já caiu, desinscrever falha — não é erro de experimento.
+      if (conn) conn.noteCloseIssue('unsubscribe', err);
+    }
+    try {
+      await sub.quit();
+    } catch (err) {
+      if (conn) conn.noteCloseIssue('quit', err);
+    }
   };
 
   return { done, unsubscribe };

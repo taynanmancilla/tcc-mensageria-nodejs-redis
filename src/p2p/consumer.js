@@ -1,6 +1,7 @@
 import { performance } from 'node:perf_hooks';
 import { messagesReceived, messageLatency, messagesDuplicate } from '../common/metrics.js';
 import { recordInitialQueueTime, hostNowMs } from '../common/queue-time.js';
+import { trackedDuplicate } from '../common/connection.js';
 
 export async function setupGroup(client, streamName, groupName) {
   try {
@@ -20,7 +21,9 @@ export async function consume(mainClient, streamName, groupName, consumerName, e
 
   // XREADGROUP BLOCK retém a conexão TCP no servidor por até o timeout definido.
   // Uma conexão dedicada evita que XADD do produtor fique enfileirado atrás do BLOCK.
-  const client = mainClient.duplicate();
+  const { client, conn } = trackedDuplicate(mainClient, {
+    component: `p2p:${consumerName}`, model: 'p2p', scenario,
+  });
   await client.connect();
 
   const isPrototype = timeoutMs === 0;
@@ -81,6 +84,7 @@ export async function consume(mainClient, streamName, groupName, consumerName, e
       }
     }
   } finally {
+    if (conn) conn.markIntentionalClose();
     await client.quit();
   }
 

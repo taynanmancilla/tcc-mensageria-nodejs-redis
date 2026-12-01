@@ -11,6 +11,30 @@ import {
   formatClockCalibration,
   hostNowMs,
 } from '../common/queue-time.js';
+import {
+  DEFAULT_BURST_CONCURRENCY,
+  EmissionMarks,
+  ReceptionMarks,
+  FASE,
+  RUN_STATUS,
+  accountEmission,
+  aggregateReception,
+  computeDrain,
+  sleep,
+  summarizeEmission,
+  summarizeReception,
+  waitForPubSubCompletion,
+  waitForStreamsCompletion,
+} from './burst.js';
+import {
+  ConnectionDiagnostics,
+  countChannelSubscribers,
+  createConnectionHandle,
+  setLegSupervisor,
+  setRunDiagnostics,
+  trackedDuplicate,
+} from '../common/connection.js';
+import { DEFAULT_LEG_DEADLINE_MS, LegSupervisor, encerrarCliente } from './leg.js';
 import { produce } from '../p2p/producer.js';
 import { setupGroup, consume } from '../p2p/consumer.js';
 import { publish } from '../pubsub/publisher.js';
@@ -38,8 +62,9 @@ async function readCounterValue(counter, labels) {
 // Fecha o balanço do P2P e publica o saldo não reconciliado. Saldo negativo
 // (mais IDs únicos que enviadas) é anomalia: o Prometheus não aceita contador
 // negativo, então ele aparece apenas no resumo — nunca é silenciado nem zerado.
-function finishP2PReconciliation(scenarioId, { sent, groupLedger, abandonedLedger, lost = 0 }) {
+function finishP2PReconciliation(scenarioId, { sent, groupLedger, abandonedLedger, lost = 0, conclusiva = true }) {
   const rec = reconcileP2P({
+    conclusiva,
     sent,
     processed: groupLedger.events,
     unique: groupLedger.unique,
@@ -50,7 +75,10 @@ function finishP2PReconciliation(scenarioId, { sent, groupLedger, abandonedLedge
     abandonedUnique: abandonedLedger.unique,
     repeatedIds: groupLedger.repeatedIds,
   });
-  if (rec.unreconciled > 0) {
+  // Só publica saldo não reconciliado quando a corrida produziu balanço
+  // fechável. Numa corrida interrompida o resíduo é "ainda não processado",
+  // não uma falha de reconciliação — publicá-lo contaminaria a série.
+  if (conclusiva && rec.unreconciled > 0) {
     messagesUnreconciled.inc({ model: 'p2p', scenario: scenarioId }, rec.unreconciled);
   }
   return rec;
@@ -70,10 +98,10 @@ function summarizeQueueMetrics(queueMetrics) {
 
 // Fecha o balanço do Pub/Sub por assinante. O denominador agregado é a
 // oportunidade de entrega (publicadas × assinantes), nunca publicadas sozinhas.
-function finishPubSubReconciliation(scenarioId, { published, subscribers }) {
-  const rec = reconcilePubSub({ published, subscribers });
+function finishPubSubReconciliation(scenarioId, { published, subscribers, conclusiva = true }) {
+  const rec = reconcilePubSub({ published, subscribers, conclusiva });
   const residual = rec.perSubscriber.reduce((sum, s) => sum + Math.max(0, s.unreconciled), 0);
-  if (residual > 0) {
+  if (conclusiva && residual > 0) {
     messagesUnreconciled.inc({ model: 'pubsub', scenario: scenarioId }, residual);
   }
   return rec;
@@ -85,16 +113,25 @@ export async function runScenario(scenarioId) {
 
   const { id, name, model, rate, duration, messageSize } = scenario;
   const runId = buildRunId();
-  const totalMessages = rate * duration;
-  const timeoutMs = Math.ceil(duration * 1.5 * 1000);
+  const isBurst = scenario.pattern === 'burst';
+  // Em rajada o volume é explícito e INDEPENDENTE da duração. Os cenários
+  // históricos não têm o campo `messages`, então continuam derivando de
+  // rate × duration exatamente como antes.
+  const totalMessages = scenario.messages ?? rate * duration;
+  const timeoutMs = Math.ceil((duration ?? 0) * 1.5 * 1000);
 
   const sep = '='.repeat(60);
   console.log('\n' + sep);
   console.log(`TCC — ${name}`);
   console.log(sep);
   console.log(`Cenário:     ${id}`);
-  console.log(`Rate:        ${rate} msg/s`);
-  console.log(`Duration:    ${duration}s`);
+  if (isBurst) {
+    console.log(`Padrão:      rajada (sem intervalo artificial, concorrência limitada)`);
+    console.log(`Concorrência:${String(scenario.burstConcurrency ?? DEFAULT_BURST_CONCURRENCY).padStart(4)} envios em voo por emissor`);
+  } else {
+    console.log(`Rate:        ${rate} msg/s`);
+    console.log(`Duration:    ${duration}s`);
+  }
   console.log(`Total msgs:  ${totalMessages} por modelo`);
   console.log(`MessageSize: ~${messageSize} bytes`);
   console.log(`Modelo:      ${model}`);
@@ -107,19 +144,32 @@ export async function runScenario(scenarioId) {
   await connect();
   const client = getClient();
 
+  // Diagnóstico de conexões da corrida: garante listener de 'error' em todo
+  // cliente duplicado e acumula o histórico de quedas/reconexões.
+  const diagnostics = setRunDiagnostics(new ConnectionDiagnostics());
+
   const results = {};
 
   if (model === 'p2p' || model === 'both') {
-    results.p2p = await runP2P(client, scenario, { totalMessages, timeoutMs, runId });
+    results.p2p = isBurst
+      ? await runP2PBurst(client, scenario, { totalMessages, runId, diagnostics })
+      : await runP2P(client, scenario, { totalMessages, timeoutMs, runId });
   }
 
   if (model === 'pubsub' || model === 'both') {
-    results.pubsub = await runPubSub(client, scenario, { totalMessages, timeoutMs, runId });
+    results.pubsub = isBurst
+      ? await runPubSubBurst(client, scenario, { totalMessages, runId, diagnostics })
+      : await runPubSub(client, scenario, { totalMessages, timeoutMs, runId });
   }
 
-  printSummary(results);
+  // Status da corrida: INTERROMPIDA se qualquer perna foi interrompida.
+  const status = Object.values(results).some((r) => r?.status === RUN_STATUS.INTERROMPIDA)
+    ? RUN_STATUS.INTERROMPIDA
+    : RUN_STATUS.CONCLUIDA;
 
-  return { server };
+  printSummary(results, { status, diagnostics });
+
+  return { server, status, results, diagnostics };
 }
 
 async function runP2P(client, scenario, { totalMessages, timeoutMs, runId }) {
@@ -266,7 +316,9 @@ async function runP2P(client, scenario, { totalMessages, timeoutMs, runId }) {
 // Uses a shared mutable object so all workers stop as soon as the aggregate
 // received count reaches the target — avoiding individual-count deadlocks.
 async function runWorker(client, streamName, groupName, workerName, scenario, sharedState, logEvery, timeoutMs, ledger = null, queueMetrics = null) {
-  const workerClient = client.duplicate();
+  const { client: workerClient, conn } = trackedDuplicate(client, {
+    component: `p2p:${workerName}`, model: 'p2p', scenario,
+  });
   await workerClient.connect();
 
   const deadline = Date.now() + timeoutMs;
@@ -321,6 +373,7 @@ async function runWorker(client, streamName, groupName, workerName, scenario, sh
       }
     }
   } finally {
+    if (conn) conn.markIntentionalClose();
     await workerClient.quit();
   }
 
@@ -333,7 +386,9 @@ async function runWorker(client, streamName, groupName, workerName, scenario, sh
 // simulating a crash mid-processing. Never increments messagesReceived/latency
 // for the abandoned batch: those messages only count once recovered.
 async function runFailingWorker(client, streamName, groupName, workerName, scenario, sharedState, logEvery, timeoutMs, failAtMs, ledger = null, abandonedLedger = null, queueMetrics = null) {
-  const workerClient = client.duplicate();
+  const { client: workerClient, conn } = trackedDuplicate(client, {
+    component: `p2p:${workerName}`, model: 'p2p', scenario,
+  });
   await workerClient.connect();
 
   const deadline = Date.now() + timeoutMs;
@@ -406,6 +461,7 @@ async function runFailingWorker(client, streamName, groupName, workerName, scena
       }
     }
   } finally {
+    if (conn) conn.markIntentionalClose();
     await workerClient.quit();
   }
 
@@ -420,7 +476,9 @@ async function runFailingWorker(client, streamName, groupName, workerName, scena
 // sweep is enough — the abandoned batch is bounded by XREADGROUP's own COUNT (10),
 // never by the full failure window's message volume (unlike Pub/Sub's loss).
 async function recoverPendingMessages(client, streamName, groupName, recoveryConsumer, scenario, sharedState, recoverAtMs, ledger = null, queueMetrics = null) {
-  const recoveryClient = client.duplicate();
+  const { client: recoveryClient, conn } = trackedDuplicate(client, {
+    component: `p2p:recuperacao:${recoveryConsumer}`, model: 'p2p', scenario,
+  });
   await recoveryClient.connect();
 
   const waitMs = recoverAtMs - Date.now();
@@ -467,6 +525,7 @@ async function recoverPendingMessages(client, streamName, groupName, recoveryCon
       sharedState.total++;
     }
   } finally {
+    if (conn) conn.markIntentionalClose();
     await recoveryClient.quit();
   }
 
@@ -479,12 +538,15 @@ async function recoverPendingMessages(client, streamName, groupName, recoveryCon
 // Each producer gets a static, non-overlapping slice of totalMessages — no
 // coordination needed between producers, unlike the shared-target consumer side.
 async function runProducer(client, streamName, count, rate, scenario, messageSize, runId, emitterId) {
-  const producerClient = client.duplicate();
+  const { client: producerClient, conn } = trackedDuplicate(client, {
+    component: `p2p:${emitterId}`, model: 'p2p', scenario,
+  });
   await producerClient.connect();
 
   try {
     return await produce(producerClient, streamName, count, { rate, scenario, messageSize, runId, emitterId });
   } finally {
+    if (conn) conn.markIntentionalClose();
     await producerClient.quit();
   }
 }
@@ -667,12 +729,15 @@ async function runPubSubWithFailure(client, scenario, { totalMessages, timeoutMs
 // Each publisher gets a static, non-overlapping slice of totalMessages — no
 // coordination needed between publishers, mirroring the P2P producer side.
 async function runPublisher(client, channel, count, rate, scenario, messageSize, runId, emitterId) {
-  const publisherClient = client.duplicate();
+  const { client: publisherClient, conn } = trackedDuplicate(client, {
+    component: `pubsub:${emitterId}`, model: 'pubsub', scenario,
+  });
   await publisherClient.connect();
 
   try {
     return await publish(publisherClient, channel, count, { rate, scenario, messageSize, runId, emitterId });
   } finally {
+    if (conn) conn.markIntentionalClose();
     await publisherClient.quit();
   }
 }
@@ -715,6 +780,575 @@ export function printQueueTime(r) {
   console.log('               o que superestima a espera em até 1ms); t_processamento vem do host.');
 }
 
+// =====================================================================
+// MODO RAJADA (burst) — complementar ao C4 cadenciado, nunca substituto.
+// Caminhos próprios: runP2P()/runPubSub() cadenciados ficam intocados.
+// =====================================================================
+
+// Worker de rajada. Mesmas observações do worker cadenciado (latência,
+// recebimento, ledger, duplicação, tempo em fila, XACK), mas com regra de
+// parada própria: roda até o orquestrador sinalizar conclusão ou até o limite
+// explícito de drenagem. Lê em lotes maiores porque sob backlog um COUNT
+// pequeno mediria round-trip de cliente, não a drenagem do sistema.
+async function runBurstWorker(client, streamName, groupName, workerName, scenario, state, ledger, queueMetrics, receptionMarks, readBatch) {
+  const { client: workerClient, conn } = trackedDuplicate(client, {
+    component: `p2p:rajada:${workerName}`, model: 'p2p', scenario,
+  });
+  await workerClient.connect();
+
+  let processadas = 0;
+
+  try {
+    while (!state.stop && (!state.gate || state.gate.aberto) && performance.now() < state.deadlineAt) {
+      const results = await workerClient.xReadGroup(
+        groupName,
+        workerName,
+        [{ key: streamName, id: '>' }],
+        { COUNT: readBatch, BLOCK: 200 },
+      );
+
+      // Uma leitura bem-sucedida após reconexão é evidência de que o consumo
+      // voltou a funcionar — o socket aberto, sozinho, não seria.
+      if (conn) conn.confirmFunctional('xReadGroup-bem-sucedido');
+
+      if (!results) continue;
+      // Portão fechado após a leitura: nada mais e contabilizado.
+      if (state.gate && !state.gate.aberto) break;
+
+      for (const { messages } of results) {
+        for (const { id, message } of messages) {
+          if (state.gate && !state.gate.aberto) break;
+          const processingStartMs = hostNowMs();
+          const data = JSON.parse(message.payload);
+          const latencySeconds = (performance.now() - data.timestamp) / 1000;
+
+          messageLatency.observe({ model: 'p2p', scenario }, latencySeconds);
+          messagesReceived.inc({ model: 'p2p', scenario });
+          const firstProcessing = ledger ? ledger.record(data.mid) : true;
+          if (!firstProcessing) {
+            messagesDuplicate.inc({ model: 'p2p', scenario });
+          }
+          if (firstProcessing) {
+            recordInitialQueueTime(queueMetrics, id, processingStartMs);
+          }
+          await workerClient.xAck(streamName, groupName, id);
+
+          if (receptionMarks) receptionMarks.mark();
+          processadas++;
+          state.processed++;
+        }
+      }
+    }
+  } catch (erro) {
+    // O worker NÃO propaga: registra a falha e devolve o parcial, para que a
+    // corrida possa ser fechada com as evidências já coletadas.
+    state.falhas.push({
+      fase: FASE.DRENAGEM, componente: workerName,
+      mensagem: erro?.message ?? String(erro), processadasAteAqui: processadas,
+    });
+    console.warn(`[p2p:rajada:${workerName}] falha no processamento: ${erro?.message ?? erro}`);
+  } finally {
+    // Fechamento com prazo: quit() travaria se o Redis sumiu.
+    await encerrarCliente(workerClient, conn, { graceMs: 1000 });
+  }
+
+  return processadas;
+}
+
+async function runP2PBurst(client, scenario, { totalMessages, runId, diagnostics }) {
+  const { id, messageSize } = scenario;
+  const numProducers = scenario.producers ?? 1;
+  const numConsumers = scenario.consumers ?? 1;
+  const concurrency = scenario.burstConcurrency ?? DEFAULT_BURST_CONCURRENCY;
+  const readBatch = scenario.burstReadBatch ?? 100;
+  const drainTimeoutMs = scenario.drainTimeoutMs ?? 60_000;
+  const legDeadlineMs = scenario.legDeadlineMs ?? DEFAULT_LEG_DEADLINE_MS;
+  const stream = `tcc:p2p:${id}`;
+  const group  = `${id}-group`;
+
+  const groupLedger = new Ledger(`grupo:${group}`);
+  const abandonedLedger = new Ledger(`abandonadas:${group}`);
+  const queueMetrics = createQueueMetrics(id);
+  const emission = new EmissionMarks();
+  const reception = new ReceptionMarks();
+
+  // Prazo da perna ARMADO ANTES de qualquer I/O — inclusive antes do connect()
+  // do cliente de controle, que também pode travar com o Redis fora.
+  const perna = new LegSupervisor({ nome: `p2p:${id}`, model: 'p2p', scenario: id, deadlineMs: legDeadlineMs, diagnostics });
+  setLegSupervisor(perna);
+  perna.armar();
+
+  const state = { processed: 0, stop: false, deadlineAt: Infinity, falhas: [], gate: perna };
+  let workerTasks = [];
+  let workerNames = [];
+  let fase = FASE.PREPARACAO;
+  let status = RUN_STATUS.CONCLUIDA;
+  let completion = { reason: 'nao-alcancado', pending: null };
+  let naoEnviadasEmissao = 0;
+  let incertasEmissao = 0;
+  let ctrl = null;
+
+  console.log(`\n[P2P] RAJADA — ${totalMessages} msgs | ${numProducers} producer(es), até ${concurrency} em voo cada → ${numConsumers} worker(s)`);
+  console.log(`[P2P] prazo da perna: ${(legDeadlineMs / 1000).toFixed(0)}s (cobre preparação, emissão, drenagem e encerramento)`);
+  const wallStart = Date.now();
+
+  try {
+    // Cliente de CONTROLE próprio da perna. O cliente principal da corrida
+    // nunca é usado em operação bloqueante aqui: ele é compartilhado com a
+    // outra perna e não pode ser destruído por prazo.
+    const ctrlDup = trackedDuplicate(client, { component: `p2p:controle:${id}`, model: 'p2p', scenario: id });
+    ctrl = ctrlDup.client;
+    await ctrl.connect();
+
+    await ctrl.del(stream);
+    await setupGroup(ctrl, stream, group);
+    queueMetrics.clock = await measureRedisClockOffset(ctrl);
+    console.log(`[p2p] relógio — ${formatClockCalibration(queueMetrics.clock)}`);
+
+    workerNames = Array.from({ length: numConsumers }, (_, i) => `worker-${i + 1}`);
+    workerTasks = workerNames.map((name) =>
+      runBurstWorker(client, stream, group, name, id, state, groupLedger, queueMetrics, reception, readBatch),
+    );
+    await sleep(150);
+    console.log(`[p2p] ${numConsumers} worker(s) prontos — liberando emissores`);
+
+    fase = FASE.EMISSAO;
+    const producerCounts = splitLoad(totalMessages, numProducers);
+    const producerNames = Array.from({ length: numProducers }, (_, i) => `producer-${i + 1}`);
+
+    const resultados = await Promise.allSettled(
+      producerNames.map(async (name, i) => {
+        const { client: producerClient, conn } = trackedDuplicate(client, {
+          component: `p2p:rajada:${name}`, model: 'p2p', scenario: id,
+        });
+        await producerClient.connect();
+        try {
+          return await produce(producerClient, stream, producerCounts[i], {
+            scenario: id, messageSize, runId, emitterId: name,
+            burst: true, burstConcurrency: concurrency, marks: emission, gate: perna,
+          });
+        } finally {
+          await encerrarCliente(producerClient, conn, { graceMs: 1000 });
+        }
+      }),
+    );
+
+    for (const r of resultados) {
+      if (r.status === 'rejected') {
+        const e = r.reason;
+        naoEnviadasEmissao += (e?.naoEnviadas ?? 0);
+        incertasEmissao += (e?.incertas ?? (e?.naoEnviadas === undefined ? 1 : 0));
+        state.falhas.push({
+          fase: FASE.EMISSAO,
+          componente: e?.emitterId ?? 'emissor-desconhecido',
+          naoEnviadas: e?.naoEnviadas ?? null,
+          incertas: e?.incertas ?? null,
+          mensagem: e?.message ?? String(e),
+          causa: e?.causa?.message ?? null,
+          confirmadasAteAqui: e?.confirmadas ?? null,
+        });
+      }
+    }
+    if (naoEnviadasEmissao + incertasEmissao > 0) status = RUN_STATUS.INTERROMPIDA;
+
+    fase = FASE.DRENAGEM;
+    if (perna.aberto) {
+      state.deadlineAt = performance.now() + drainTimeoutMs;
+      completion = await waitForStreamsCompletion({
+        client: ctrl, stream, group, ledger: groupLedger,
+        expected: emission.confirmedCount, deadlineAt: state.deadlineAt,
+      });
+    } else {
+      completion = { reason: 'prazo-da-perna-esgotado', pending: null };
+    }
+  } catch (erro) {
+    status = RUN_STATUS.INTERROMPIDA;
+    state.falhas.push({ fase, componente: 'runP2PBurst', mensagem: erro?.message ?? String(erro) });
+    console.warn(`[P2P] rajada interrompida na fase ${fase}: ${erro?.message ?? erro}`);
+  } finally {
+    fase = FASE.ENCERRAMENTO;
+    state.stop = true;
+    await Promise.allSettled(workerTasks);
+    if (perna.aberto) {
+      await encerrarCliente(ctrl, null, { graceMs: 1000 });
+      perna.desarmar();
+    }
+    setLegSupervisor(null);
+  }
+
+  const workerCounts = await Promise.all(workerTasks.map((p) => p.then((v) => v, () => 0)));
+
+  if (perna.expirado) {
+    status = RUN_STATUS.INTERROMPIDA;
+    completion = { reason: perna.motivo, pending: completion.pending };
+    state.falhas.push({ fase, componente: `perna:p2p:${id}`, mensagem: `prazo de ${(legDeadlineMs / 1000).toFixed(0)}s esgotado — conexões da perna destruídas para desbloquear operações pendentes` });
+  }
+  if (state.falhas.length > 0) status = RUN_STATUS.INTERROMPIDA;
+
+  const elapsed = ((Date.now() - wallStart) / 1000).toFixed(2);
+  const receivedP2P = workerCounts.reduce((sum, n) => sum + n, 0);
+  const contabilidade = accountEmission({
+    planejadas: totalMessages, marks: emission,
+    naoEnviadas: naoEnviadasEmissao, incertas: incertasEmissao,
+  });
+  const conclusiva = status === RUN_STATUS.CONCLUIDA && contabilidade.desconhecidas === 0;
+
+  console.log(`[P2P] Rajada ${status === RUN_STATUS.CONCLUIDA ? 'concluída' : 'INTERROMPIDA'} — ${contabilidade.confirmadas} confirmadas | ${receivedP2P} processadas | ${elapsed}s | motivo: ${completion.reason}`);
+
+  return {
+    status,
+    sent: contabilidade.confirmadas,
+    received: receivedP2P,
+    elapsed,
+    workers: Object.fromEntries(workerNames.map((name, i) => [name, workerCounts[i] ?? 0])),
+    reconciliation: finishP2PReconciliation(id, {
+      sent: contabilidade.confirmadas, groupLedger, abandonedLedger, conclusiva,
+    }),
+    // Com operações de resultado desconhecido a conta NÃO pode ser apresentada
+    // como exata: não se sabe quantas realmente entraram no stream.
+    reconciliationRessalva: contabilidade.desconhecidas > 0
+      ? `${contabilidade.desconhecidas} operação(ões) de resultado DESCONHECIDO — a reconciliação abaixo NÃO é exata`
+      : null,
+    queueTime: summarizeQueueMetrics(queueMetrics),
+    burst: {
+      pattern: 'burst',
+      concurrency,
+      readBatch,
+      drainTimeoutMs,
+      fase,
+      contabilidade,
+      emission: summarizeEmission(emission),
+      reception: summarizeReception(reception),
+      drain: computeDrain(emission, reception),
+      completionReason: completion.reason,
+      pendingFinal: completion.pending,
+      uniqueProcessed: groupLedger.unique,
+      falhas: state.falhas,
+      perna: perna.snapshot(),
+      conexoes: diagnostics ? diagnostics.snapshot() : null,
+    },
+  };
+}
+
+async function runPubSubBurst(client, scenario, { totalMessages, runId, diagnostics }) {
+  const { id, messageSize } = scenario;
+  const numPublishers = scenario.producers ?? 1;
+  const numSubscribers = scenario.subscribers ?? 1;
+  const concurrency = scenario.burstConcurrency ?? DEFAULT_BURST_CONCURRENCY;
+  const drainTimeoutMs = scenario.drainTimeoutMs ?? 60_000;
+  const quietMs = scenario.postEmissionQuietMs ?? 2_000;
+  const legDeadlineMs = scenario.legDeadlineMs ?? DEFAULT_LEG_DEADLINE_MS;
+  const channel = `tcc:pubsub:${id}`;
+
+  const perna = new LegSupervisor({ nome: `pubsub:${id}`, model: 'pubsub', scenario: id, deadlineMs: legDeadlineMs, diagnostics });
+  setLegSupervisor(perna);
+  perna.armar();
+
+  const assinantes = Array.from({ length: numSubscribers }, (_, i) => {
+    const name = `subscriber-${i + 1}`;
+    return {
+      name,
+      ledger: new Ledger(`assinante:${name}`),
+      marks: new ReceptionMarks(),
+      conn: diagnostics
+        ? createConnectionHandle({ diagnostics, component: `pubsub:${name}`, model: 'pubsub', scenario: id })
+        : null,
+    };
+  });
+
+  const emission = new EmissionMarks();
+  const falhas = [];
+  let fase = FASE.PREPARACAO;
+  let status = RUN_STATUS.CONCLUIDA;
+  let completion = { reason: 'nao-alcancado' };
+  let naoEnviadasEmissao = 0;
+  let incertasEmissao = 0;
+  let subs = [];
+  let numsubFinal = null;
+  let ctrl = null;
+
+  console.log(`\n[Pub/Sub] RAJADA — ${totalMessages} msgs | ${numPublishers} publisher(es), até ${concurrency} em voo cada → ${numSubscribers} subscriber(s)`);
+  console.log(`[Pub/Sub] prazo da perna: ${(legDeadlineMs / 1000).toFixed(0)}s (cobre preparação, emissão, observação e encerramento)`);
+  const wallStart = Date.now();
+
+  try {
+    const ctrlDup = trackedDuplicate(client, { component: `pubsub:controle:${id}`, model: 'pubsub', scenario: id });
+    ctrl = ctrlDup.client;
+    await ctrl.connect();
+
+    subs = await Promise.all(
+      assinantes.map((a) => subscribe(client, channel, totalMessages, {
+        scenario: id,
+        timeoutMs: drainTimeoutMs + 60_000,
+        ledger: a.ledger,
+        receptionMarks: a.marks,
+        conn: a.conn,
+        gate: perna,
+      })),
+    );
+    const numsubInicial = await countChannelSubscribers(ctrl, channel);
+    console.log(`[pubsub] ${numSubscribers} assinatura(s) confirmada(s) — PUBSUB NUMSUB = ${numsubInicial} — liberando publicadores`);
+
+    fase = FASE.EMISSAO;
+    const publisherCounts = splitLoad(totalMessages, numPublishers);
+    const publisherNames = Array.from({ length: numPublishers }, (_, i) => `publisher-${i + 1}`);
+
+    const resultados = await Promise.allSettled(
+      publisherNames.map(async (name, i) => {
+        const { client: publisherClient, conn } = trackedDuplicate(client, {
+          component: `pubsub:rajada:${name}`, model: 'pubsub', scenario: id,
+        });
+        await publisherClient.connect();
+        try {
+          return await publish(publisherClient, channel, publisherCounts[i], {
+            scenario: id, messageSize, runId, emitterId: name,
+            burst: true, burstConcurrency: concurrency, marks: emission, gate: perna,
+          });
+        } finally {
+          await encerrarCliente(publisherClient, conn, { graceMs: 1000 });
+        }
+      }),
+    );
+
+    for (const r of resultados) {
+      if (r.status === 'rejected') {
+        const e = r.reason;
+        naoEnviadasEmissao += (e?.naoEnviadas ?? 0);
+        incertasEmissao += (e?.incertas ?? (e?.naoEnviadas === undefined ? 1 : 0));
+        falhas.push({
+          fase: FASE.EMISSAO,
+          componente: e?.emitterId ?? 'publicador-desconhecido',
+          naoEnviadas: e?.naoEnviadas ?? null,
+          incertas: e?.incertas ?? null,
+          mensagem: e?.message ?? String(e),
+          causa: e?.causa?.message ?? null,
+          confirmadasAteAqui: e?.confirmadas ?? null,
+        });
+      }
+    }
+    if (naoEnviadasEmissao + incertasEmissao > 0) status = RUN_STATUS.INTERROMPIDA;
+
+    fase = FASE.DRENAGEM;
+    if (perna.aberto) {
+      completion = await waitForPubSubCompletion({
+        ledgers: assinantes.map((a) => a.ledger),
+        expectedPerSubscriber: emission.confirmedCount,
+        quietMs,
+        deadlineAt: performance.now() + drainTimeoutMs,
+      });
+    } else {
+      completion = { reason: 'prazo-da-perna-esgotado' };
+    }
+  } catch (erro) {
+    status = RUN_STATUS.INTERROMPIDA;
+    falhas.push({ fase, componente: 'runPubSubBurst', mensagem: erro?.message ?? String(erro) });
+    console.warn(`[Pub/Sub] rajada interrompida na fase ${fase}: ${erro?.message ?? erro}`);
+  } finally {
+    fase = FASE.ENCERRAMENTO;
+    // Evidência de canal só é buscada se a perna ainda está viva: com o prazo
+    // esgotado, o relatório é montado sem depender do Redis.
+    if (perna.aberto) {
+      numsubFinal = await countChannelSubscribers(ctrl, channel);
+    }
+    await Promise.allSettled(subs.map((s) => s.unsubscribe()));
+    if (perna.aberto) {
+      await encerrarCliente(ctrl, null, { graceMs: 1000 });
+      perna.desarmar();
+    }
+    setLegSupervisor(null);
+  }
+
+  if (perna.expirado) {
+    status = RUN_STATUS.INTERROMPIDA;
+    completion = { reason: perna.motivo };
+    falhas.push({ fase, componente: `perna:pubsub:${id}`, mensagem: `prazo de ${(legDeadlineMs / 1000).toFixed(0)}s esgotado — conexões da perna destruídas para desbloquear operações pendentes` });
+  }
+  if (falhas.length > 0) status = RUN_STATUS.INTERROMPIDA;
+
+  const elapsed = ((Date.now() - wallStart) / 1000).toFixed(2);
+  const receivedPubSub = assinantes.reduce((sum, a) => sum + a.ledger.events, 0);
+  const contabilidade = accountEmission({
+    planejadas: totalMessages, marks: emission,
+    naoEnviadas: naoEnviadasEmissao, incertas: incertasEmissao,
+  });
+  const conclusiva = status === RUN_STATUS.CONCLUIDA && contabilidade.desconhecidas === 0;
+
+  const ackEsperado = contabilidade.confirmadas * numSubscribers;
+  const ackObservado = emission.publishAckSum;
+
+  console.log(`[Pub/Sub] Rajada ${status === RUN_STATUS.CONCLUIDA ? 'concluída' : 'INTERROMPIDA'} — ${contabilidade.confirmadas} confirmadas | ${receivedPubSub} entregas | ${elapsed}s | motivo: ${completion.reason}`);
+
+  return {
+    status,
+    sent: contabilidade.confirmadas,
+    received: receivedPubSub,
+    elapsed,
+    subscribers: Object.fromEntries(assinantes.map((a) => [a.name, a.ledger.events])),
+    expectedPerSubscriber: contabilidade.confirmadas,
+    reconciliation: finishPubSubReconciliation(id, {
+      published: contabilidade.confirmadas,
+      subscribers: assinantes.map((a) => ({ name: a.name, ledger: a.ledger })),
+      conclusiva,
+    }),
+    reconciliationRessalva: contabilidade.desconhecidas > 0
+      ? `${contabilidade.desconhecidas} operação(ões) de resultado DESCONHECIDO — a reconciliação abaixo NÃO é exata`
+      : null,
+    burst: {
+      pattern: 'burst',
+      concurrency,
+      drainTimeoutMs,
+      quietMs,
+      fase,
+      contabilidade,
+      emission: summarizeEmission(emission),
+      reception: summarizeReception(aggregateReception(assinantes.map((a) => a.marks))),
+      drain: computeDrain(emission, aggregateReception(assinantes.map((a) => a.marks))),
+      completionReason: completion.reason,
+      publishAck: { esperado: ackEsperado, observado: ackObservado, delta: ackObservado === null ? null : ackObservado - ackEsperado },
+      numsubFinal,
+      porAssinante: assinantes.map((a) => ({
+        nome: a.name,
+        entregas: a.ledger.events,
+        unicas: a.ledger.unique,
+        repetidas: a.ledger.repeats,
+        residual: contabilidade.confirmadas - a.ledger.unique,
+        estadoConexao: a.conn ? a.conn.estado : 'nao-rastreado',
+        marcos: summarizeReception(a.marks),
+      })),
+      falhas,
+      perna: perna.snapshot(),
+      conexoes: diagnostics ? diagnostics.snapshot() : null,
+    },
+  };
+}
+
+export function printBurst(r) {
+  const b = r.burst;
+  if (!b) return;
+
+  const ms = (v) => (v === null || v === undefined ? '—' : `${v.toFixed(1)}ms`);
+  const e = b.emission;
+
+  const c = b.contabilidade;
+
+  console.log('         --- rajada ---');
+  console.log(`         status da perna: ${b.falhas && b.falhas.length > 0 ? 'INTERROMPIDA' : 'concluída'} | fase final: ${b.fase}`);
+  console.log(`         concorrência: até ${b.concurrency} envios em voo por emissor${b.readBatch ? ` | leitura em lotes de ${b.readBatch}` : ''}`);
+  console.log(`         payload serializado: ${e.payloadBytesFirst} bytes (exato na 1ª: ${e.payloadBytesExactFirst}) | mín ${e.payloadBytesMin} | máx ${e.payloadBytesMax}`);
+
+  if (c) {
+    console.log(`         contabilidade de emissão:`);
+    console.log(`           planejadas ${c.planejadas} | iniciadas ${c.iniciadas} | confirmadas ${c.confirmadas}`);
+    console.log(`           comprovadamente NÃO enviadas ${c.naoEnviadas} | resultado DESCONHECIDO ${c.desconhecidas} | nunca iniciadas ${c.naoIniciadas}`);
+    if (c.incertas > 0) {
+      console.log(`           das desconhecidas, ${c.incertas} vieram de erro de conexão APÓS a tentativa de envio:`);
+      console.log(`             não há como provar se chegaram ao Redis — nunca contam como perda`);
+    }
+    if (c.desconhecidas > 0 || c.naoIniciadas > 0) {
+      console.log(`           (desconhecidas e não iniciadas NÃO são perda do modelo de mensageria —`);
+      console.log(`            são mensagens cujo destino o runner não pode afirmar)`);
+    }
+  }
+
+  // Situação na interrupção: cada grandeza com seu nome, nenhuma virando perda.
+  if (c && r.status === RUN_STATUS.INTERROMPIDA) {
+    const processadasUnicas = b.uniqueProcessed ?? null;
+    console.log(`         situação na interrupção (NENHUM destes números é perda do modelo):`);
+    console.log(`           confirmadas pelo Redis ............ ${c.confirmadas}`);
+    if (processadasUnicas !== null) {
+      console.log(`           processadas (IDs únicos) ......... ${processadasUnicas}`);
+      console.log(`           não processadas até a interrupção  ${Math.max(0, c.confirmadas - processadasUnicas)}`);
+    }
+    if (b.pendingFinal === null || b.pendingFinal === undefined) {
+      console.log(`           pendentes conhecidas (XPENDING) .. NÃO OBSERVADO (Redis indisponível no encerramento)`);
+    } else {
+      console.log(`           pendentes conhecidas (XPENDING) .. ${b.pendingFinal}`);
+    }
+    console.log(`           resultado desconhecido ........... ${c.desconhecidas}`);
+    console.log(`           nunca iniciadas .................. ${c.naoIniciadas}`);
+  }
+
+  console.log(`         marcos (relógio monotônico, ms desde o início do processo):`);
+  console.log(`           1º envio iniciado:                ${ms(e.firstSendStartedAt)}`);
+  console.log(`           último envio iniciado:            ${ms(e.lastSendStartedAt)}`);
+  console.log(`           última confirmação de publicação: ${ms(e.lastConfirmedAt)}`);
+  console.log(`           último recebimento observado:     ${ms(b.reception?.lastReceivedAt)}`);
+  if (b.reception?.firstReceivedAt !== null && b.reception?.firstReceivedAt !== undefined) {
+    console.log(`           (1º recebimento: ${ms(b.reception.firstReceivedAt)} | span de recepção: ${ms(b.reception.receptionSpanMs)})`);
+  }
+  console.log(`         emissão: ${e.confirmedCount} confirmadas em ${ms(e.emissionMs)} → ${e.emissionRatePerSecond === null ? '—' : e.emissionRatePerSecond.toFixed(0)} msg/s`);
+  console.log(`           (janela da taxa = 1º envio iniciado → última confirmação; span de inícios: ${ms(e.sendStartSpanMs)})`);
+
+  if (b.publishAck) {
+    const { esperado, observado, delta } = b.publishAck;
+    console.log(`         PUBLISH — assinantes alcançados: observado ${observado ?? '—'} | esperado ${esperado} (confirmadas × assinantes) | delta ${delta ?? '—'}`);
+    console.log(`           PUBLISH informa alcance no instante da publicação; NÃO confirma processamento no assinante.`);
+    if (b.numsubFinal !== null && b.numsubFinal !== undefined) {
+      console.log(`         PUBSUB NUMSUB ao fim da observação: ${b.numsubFinal} assinante(s) visível(is) ao Redis`);
+    }
+  }
+
+  if (b.drain.overlapped) {
+    console.log(`         pós-emissão: 0ms — o último recebimento ocorreu ${ms(b.drain.overlapMs)} ANTES da última confirmação`);
+    console.log(`           (sobreposição: os receptores drenaram enquanto os emissores ainda publicavam)`);
+  } else {
+    console.log(`         pós-emissão (última confirmação → último recebimento): ${ms(b.drain.postEmissionMs)}`);
+  }
+
+  if (b.perna) {
+    const p = b.perna;
+    console.log(`         prazo da perna: ${(p.deadlineMs / 1000).toFixed(0)}s | decorrido ${(p.decorridoMs / 1000).toFixed(1)}s | ${p.expirado ? "ESGOTADO" : "dentro do prazo"}`);
+    if (p.expirado) {
+      console.log(`           motivo: ${p.motivo} — ${p.conexoesRegistradas} conexão(ões) da perna destruídas para desbloquear pendências`);
+      console.log('           (cliente principal da corrida e outras pernas intocados)');
+    }
+  }
+  console.log(`         encerramento: ${b.completionReason}`);
+  if (b.pendingFinal !== undefined && b.pendingFinal !== null) {
+    console.log(`           XPENDING final: ${b.pendingFinal} | processamentos únicos: ${b.uniqueProcessed}`);
+  }
+
+  if (b.porAssinante) {
+    console.log(`         por assinante:`);
+    for (const s of b.porAssinante) {
+      console.log(`           ${s.nome}: ${s.entregas} entregas | únicas ${s.unicas}/${r.expectedPerSubscriber} | repetidas ${s.repetidas} | residual ${s.residual}`);
+      console.log(`             estado da conexão: ${s.estadoConexao} | 1ª entrega ${ms(s.marcos.firstReceivedAt)} | última ${ms(s.marcos.lastReceivedAt)}`);
+    }
+    if (r.status === RUN_STATUS.INTERROMPIDA) {
+      console.log('           Corrida INTERROMPIDA: o residual acima é "não entregue ATÉ a interrupção".');
+      console.log('           Não é perda, nem é atribuível a desconexão sem evidência própria.');
+    } else {
+      console.log('           residual = confirmadas − únicas do assinante. Sem causa atribuída:');
+      console.log('           pode ser queda, atraso ou ausência de entrega — ver estado e eventos de conexão.');
+    }
+  }
+
+  if (b.falhas && b.falhas.length > 0) {
+    console.log(`         FALHAS REGISTRADAS (${b.falhas.length}):`);
+    for (const f of b.falhas.slice(0, 10)) {
+      console.log(`           [${f.fase}] ${f.componente}: ${f.mensagem}`);
+      if (f.causa) console.log(`             causa: ${f.causa}`);
+      if (f.confirmadasAteAqui !== null && f.confirmadasAteAqui !== undefined) {
+        console.log(`             confirmadas por este emissor antes da falha: ${f.confirmadasAteAqui}`);
+      }
+      if (f.processadasAteAqui !== undefined) {
+        console.log(`             processadas por este worker antes da falha: ${f.processadasAteAqui}`);
+      }
+    }
+    if (b.falhas.length > 10) console.log(`           ... e mais ${b.falhas.length - 10}`);
+  }
+
+  if (b.conexoes && (b.conexoes.totalErros > 0 || b.conexoes.totalDesconexoes > 0)) {
+    console.log(`         conexões: ${b.conexoes.totalErros} erro(s) | ${b.conexoes.totalDesconexoes} desconexão(ões)`);
+    for (const comp of b.conexoes.componentes) {
+      if (comp.erros === 0 && comp.desconexoes === 0) continue;
+      console.log(`           ${comp.component}: estado ${comp.estado} | erros ${comp.erros} | desconexões ${comp.desconexoes} | reconexões ${comp.reconexoes}`);
+      if (comp.ultimaMensagemErro) console.log(`             último erro: ${comp.ultimaMensagemErro}`);
+      if (comp.evidenciaConfirmacao) console.log(`             confirmado novamente por: ${comp.evidenciaConfirmacao}`);
+    }
+  }
+}
+
 // Exportada só para ser testada diretamente (tests/dedup.test.js) — nenhuma
 // chamada interna muda, continua usada por printSummary() como antes.
 export function printReconciliation(r) {
@@ -722,6 +1356,9 @@ export function printReconciliation(r) {
   if (!rec) return;
 
   console.log('         --- reconciliação por identidade de mensagem ---');
+  if (r.reconciliationRessalva) {
+    console.log(`         *** ${r.reconciliationRessalva} ***`);
+  }
   if (rec.model === 'p2p') {
     console.log(`         enviadas: ${rec.sent} | processamentos registrados: ${rec.processed} | IDs únicos: ${rec.unique} | processamentos repetidos: ${rec.repeats}`);
     console.log(`         não reconciliadas: ${rec.unreconciled}  (enviadas - IDs únicos - perdas medidas: ${rec.sent} - ${rec.unique} - ${rec.lost})`);
@@ -749,16 +1386,24 @@ export function printReconciliation(r) {
       }
     }
   }
-  if (!rec.consistent) {
+  if (rec.conclusiva === false) {
+    console.log('         *** RECONCILIAÇÃO INCONCLUSIVA: a corrida não concluiu ou há operações de');
+    console.log('         *** resultado indeterminado. O saldo abaixo NÃO é diferença de entrega.');
+  } else if (!rec.consistent) {
     console.log('         *** INCONSISTÊNCIA: a conta não fechou — conferir antes de usar estes números ***');
   }
 }
 
-function printSummary(results) {
+function printSummary(results, { status = RUN_STATUS.CONCLUIDA, diagnostics = null } = {}) {
   const sep = '='.repeat(60);
   console.log('\n' + sep);
-  console.log('Resumo');
+  console.log(status === RUN_STATUS.INTERROMPIDA ? 'Resumo PARCIAL — corrida INTERROMPIDA' : 'Resumo');
   console.log(sep);
+  if (status === RUN_STATUS.INTERROMPIDA) {
+    console.log('*** Esta corrida NÃO concluiu. Os números abaixo são parciais e');
+    console.log('*** não devem ser usados como resultado experimental.');
+    console.log('');
+  }
 
   for (const [model, r] of Object.entries(results)) {
     const label = model === 'p2p' ? 'P2P    ' : 'Pub/Sub';
@@ -784,10 +1429,10 @@ function printSummary(results) {
         console.log(`         ${name}: ${count}/${r.expectedPerSubscriber} msgs (${pct}%)`);
       }
       printReconciliation(r);
+      printBurst(r);
       continue;
     }
 
-    const loss = (((r.sent - r.received) / r.sent) * 100).toFixed(1);
     // C5 (simulateFailure): surface redelivered/pendingFinal (P2P) or lost/redelivered
     // (Pub/Sub) alongside the usual loss line — "perda" stays the sent-vs-received
     // discrepancy check, unrelated to the explicit lost/redelivered counters.
@@ -797,7 +1442,16 @@ function printSummary(results) {
     } else if (r.failureWindow !== undefined) {
       failureSuffix = ` | lost: ${r.lost} | redelivered: ${r.redelivered}`;
     }
-    console.log(`${label} | ${r.sent} env | ${r.received} rec | perda: ${loss}%${failureSuffix} | ${r.elapsed}s`);
+
+    if (r.status === RUN_STATUS.INTERROMPIDA) {
+      // Numa corrida interrompida, `confirmadas - processadas` é o que ainda
+      // NÃO foi processado quando a corrida parou — não é perda do modelo de
+      // mensageria, e não pode ser apresentado como percentual de perda.
+      console.log(`${label} | ${r.sent} confirmadas | ${r.received} processadas | PERDA NÃO DETERMINADA (corrida não concluída)${failureSuffix} | ${r.elapsed}s`);
+    } else {
+      const loss = (((r.sent - r.received) / r.sent) * 100).toFixed(1);
+      console.log(`${label} | ${r.sent} env | ${r.received} rec | perda: ${loss}%${failureSuffix} | ${r.elapsed}s`);
+    }
 
     if (r.producers) {
       for (const [name, count] of Object.entries(r.producers)) {
@@ -826,10 +1480,21 @@ function printSummary(results) {
     printReconciliation(r);
     // Só imprime algo quando r.queueTime existe, isto é, apenas para o P2P.
     printQueueTime(r);
+    // Só imprime algo quando r.burst existe, isto é, apenas em rajada.
+    printBurst(r);
   }
 
   console.log('');
   console.log('Nota: P2P e Pub/Sub executados em sequência (isolamento de modelos).');
+
+  if (status === RUN_STATUS.INTERROMPIDA) {
+    // Numa corrida interrompida o processo encerra em seguida com código de
+    // erro — anunciar espera por Ctrl+C confundiria quem lê o log.
+    console.log('');
+    console.log('Corrida INTERROMPIDA: encerrando com código de erro, sem aguardar Ctrl+C.');
+    return;
+  }
+
   console.log('');
   console.log('Métricas:   http://localhost:3001/metrics');
   console.log('Prometheus: http://localhost:9090/graph');

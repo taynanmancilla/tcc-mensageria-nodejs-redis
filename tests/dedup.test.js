@@ -328,23 +328,32 @@ test('o balanço de reconciliação continua apontando inconsistências mesmo co
   assert.ok(linhas.some((l) => l.includes('sem identidade')), 'a causa provável precisa aparecer junto do alerta');
 });
 
-test('contadores históricos (sent/received/lost/redelivered) mantêm o número de pontos de incremento', () => {
-  // Guarda de regressão: a correção mexeu só em dedup.js e em printReconciliation
-  // de scenario-runner.js — nenhum ponto de incremento dos contadores
-  // históricos pode ter sido tocado. Os números abaixo foram conferidos
-  // manualmente nesta revisão (ver parecer) e travam esse invariante.
-  const arquivos = [
-    'src/load-runner/scenario-runner.js',
-    'src/p2p/consumer.js',
-    'src/p2p/producer.js',
-    'src/pubsub/subscriber.js',
-    'src/pubsub/publisher.js',
-  ];
-  const texto = arquivos.map((f) => readFileSync(new URL(`../${f}`, import.meta.url), 'utf8')).join('\n');
+test('contadores históricos (sent/received/lost/redelivered) mantêm os pontos de incremento esperados', () => {
+  // Guarda de regressão POR ARQUIVO. Contagem global esconderia uma remoção
+  // compensada por uma adição em outro lugar; por arquivo, qualquer ponto de
+  // incremento removido ou movido aparece.
+  //
+  // Cada número abaixo é justificado. O modo rajada (Etapa 3) acrescentou
+  // caminhos PARALELOS de emissão e consumo, com a mesma semântica por
+  // mensagem; nenhum incremento pré-existente foi alterado — o diff dos
+  // emissores contra o commit da Etapa 2 não remove nenhuma linha.
+  const esperado = {
+    'src/p2p/producer.js':             { messagesSent: 2 },      // cadenciado + rajada
+    'src/pubsub/publisher.js':         { messagesSent: 2 },      // cadenciado + rajada
+    'src/p2p/consumer.js':             { messagesReceived: 1 },  // consumidor único
+    'src/pubsub/subscriber.js':        { messagesReceived: 1 },  // assinante
+    'src/load-runner/scenario-runner.js': {
+      messagesReceived: 4,     // runWorker, runFailingWorker, recoverPendingMessages, runBurstWorker
+      messagesLost: 1,         // só o caminho de falha do Pub/Sub
+      messagesRedelivered: 1,  // só a recuperação via XAUTOCLAIM
+    },
+  };
 
-  const contar = (padrao) => (texto.match(new RegExp(padrao, 'g')) ?? []).length;
-  assert.equal(contar('messagesSent\\.inc'), 2);
-  assert.equal(contar('messagesReceived\\.inc'), 5);
-  assert.equal(contar('messagesLost\\.inc'), 1);
-  assert.equal(contar('messagesRedelivered\\.inc'), 1);
+  for (const [arquivo, contadores] of Object.entries(esperado)) {
+    const texto = readFileSync(new URL(`../${arquivo}`, import.meta.url), 'utf8');
+    for (const [contador, n] of Object.entries(contadores)) {
+      const encontrados = (texto.match(new RegExp(`${contador}\\.inc`, 'g')) ?? []).length;
+      assert.equal(encontrados, n, `${arquivo}: esperado ${n} incremento(s) de ${contador}, encontrado ${encontrados}`);
+    }
+  }
 });

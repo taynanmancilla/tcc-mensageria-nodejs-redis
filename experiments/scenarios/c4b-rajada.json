@@ -1,0 +1,18 @@
+{
+  "id": "c4b-rajada",
+  "name": "C4B — Rajada (configuração oficial, NÃO executada no piloto)",
+  "description": "Teste complementar de pico, referência da Entrega 2: 100.000 mensagens de ~10 KB, 3 emissores e 3 receptores. Complementa o C4 cadenciado, que permanece inalterado em c4-alta-carga.json. Volume independente de duração: nao usa rate nem duration.",
+  "model": "both",
+  "pattern": "burst",
+  "messages": 100000,
+  "messageSize": 10240,
+  "producers": 3,
+  "consumers": 3,
+  "subscribers": 3,
+  "burstConcurrency": 32,
+  "burstReadBatch": 100,
+  "drainTimeoutMs": 180000,
+  "postEmissionQuietMs": 5000,
+  "simulateFailure": false,
+  "legDeadlineMs": 600000
+}

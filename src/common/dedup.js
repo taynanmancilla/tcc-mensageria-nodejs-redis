@@ -73,7 +73,7 @@ export class Ledger {
 // `abandoned*` é diagnóstico do caminho de falha e fica FORA do balanço: uma
 // mensagem entregue e abandonada antes do processamento ainda será processada
 // uma vez depois da recuperação.
-export function reconcileP2P({ sent, processed, unique, repeats, lost = 0, missingId = 0, abandonedDeliveries = 0, abandonedUnique = 0, repeatedIds = [] }) {
+export function reconcileP2P({ sent, processed, unique, repeats, lost = 0, missingId = 0, abandonedDeliveries = 0, abandonedUnique = 0, repeatedIds = [], conclusiva = true }) {
   const unreconciled = sent - unique - lost;
   return {
     model: 'p2p',
@@ -96,13 +96,16 @@ export function reconcileP2P({ sent, processed, unique, repeats, lost = 0, missi
     // esta fórmula já exigia implicitamente missingId === 0 — comportamento
     // preservado; só passamos a nomear a causa em vez de deixá-la muda.
     consistent: unreconciled === 0 && processed - unique === repeats,
+    // Uma corrida interrompida ou com operações de resultado indeterminado não
+    // produz balanço fechável: o saldo é INCONCLUSIVO, não uma inconsistência.
+    conclusiva,
   };
 }
 
 // Balanço do Pub/Sub, por assinante. O denominador do agregado é a oportunidade
 // de entrega: publicadas × assinantes. Nunca se compara entrega agregada com
 // publicadas, porque fan-out torna received > sent por construção.
-export function reconcilePubSub({ published, subscribers }) {
+export function reconcilePubSub({ published, subscribers, conclusiva = true }) {
   const perSubscriber = subscribers.map(({ name, ledger, lost = 0 }) => {
     const unreconciled = published - ledger.unique - lost;
     return {
@@ -130,5 +133,6 @@ export function reconcilePubSub({ published, subscribers }) {
     totalRepeats: perSubscriber.reduce((sum, s) => sum + s.repeats, 0),
     perSubscriber,
     consistent: perSubscriber.every((s) => s.consistent),
+    conclusiva,
   };
 }
