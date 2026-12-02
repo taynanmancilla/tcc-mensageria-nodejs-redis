@@ -102,6 +102,12 @@ export async function runBounded(total, concurrency, task, { gate = null } = {})
   let interrompidoPorPortao = false;
   let iniciadas = 0;
   let concluidas = 0;
+  // Ocupação de slots: quantas tarefas estão DENTRO do limite de concorrência
+  // ao mesmo tempo. Evidência direta de que o teto declarado foi respeitado.
+  // Em modo cadenciado o slot inclui a espera da cadência, não só a operação
+  // no Redis — por isso EmissionMarks mede à parte o que está em voo no Redis.
+  let ocupados = 0;
+  let maxOcupados = 0;
   const erros = [];
 
   const trilhas = Array.from({ length: limite }, async () => {
@@ -112,6 +118,8 @@ export async function runBounded(total, concurrency, task, { gate = null } = {})
       const i = next++;
       if (i >= total) return;
       iniciadas++;
+      ocupados++;
+      if (ocupados > maxOcupados) maxOcupados = ocupados;
       try {
         await task(i);
         concluidas++;
@@ -119,6 +127,10 @@ export async function runBounded(total, concurrency, task, { gate = null } = {})
         erros.push({ indice: i, erro });
         abortado = true;   // as outras trilhas param na próxima volta
         return;
+      } finally {
+        // `finally` roda também no caminho do `return` acima — a ocupação
+        // nunca fica contabilizada a mais.
+        ocupados--;
       }
     }
   });
@@ -135,6 +147,8 @@ export async function runBounded(total, concurrency, task, { gate = null } = {})
     abortado,
     interrompidoPorPortao,
     naoIniciadas: Math.max(0, total - iniciadas),
+    limite,
+    maxOcupados,
   };
 }
 
@@ -157,6 +171,11 @@ export class EmissionMarks {
     // Soma dos retornos de PUBLISH (nº de assinantes que o Redis informou ter
     // alcançado). Só é alimentada no Pub/Sub; fica null no Streams.
     this.publishAckSum = null;
+    // Operações EM VOO NO REDIS: entre markSendStarted() e markConfirmed(),
+    // isto é, entre o início do comando e a resposta do broker. Difere da
+    // ocupação de slots de runBounded, que inclui a espera da cadência.
+    this.inFlight = 0;
+    this.maxInFlight = 0;
   }
 
   markSendStarted() {
@@ -164,6 +183,8 @@ export class EmissionMarks {
     if (this.firstSendStartedAt === null || t < this.firstSendStartedAt) this.firstSendStartedAt = t;
     if (this.lastSendStartedAt === null || t > this.lastSendStartedAt) this.lastSendStartedAt = t;
     this.startedCount++;
+    this.inFlight++;
+    if (this.inFlight > this.maxInFlight) this.maxInFlight = this.inFlight;
     return t;
   }
 
@@ -171,6 +192,7 @@ export class EmissionMarks {
     const t = performance.now();
     if (this.lastConfirmedAt === null || t > this.lastConfirmedAt) this.lastConfirmedAt = t;
     this.confirmedCount++;
+    if (this.inFlight > 0) this.inFlight--;
     return t;
   }
 
@@ -380,5 +402,6 @@ export function summarizeEmission(marks) {
     payloadBytesMin: marks.payloadBytesMin,
     payloadBytesMax: marks.payloadBytesMax,
     publishAckSum: marks.publishAckSum,
+    maxInFlight: marks.maxInFlight,
   };
 }

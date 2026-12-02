@@ -15,6 +15,9 @@ export async function publish(client, channel, count, opts = {}) {
     burstConcurrency = DEFAULT_BURST_CONCURRENCY,
     marks     = null,
     gate      = null,
+    // Agendador de cadência COMPARTILHADO entre os emissores da perna (C4C).
+    // null = sem cadência, que é o modo rajada do C4B.
+    pacer     = null,
   } = opts;
 
   const isPrototype = rate === Infinity;
@@ -30,11 +33,27 @@ export async function publish(client, channel, count, opts = {}) {
     p: padding,
   });
 
-  // --- RAJADA: sem o intervalo artificial do rateTicker, concorrência limitada.
-  // O caminho cadenciado, abaixo, permanece exatamente como estava.
+  // --- ORQUESTRAÇÃO POR VOLUME: concorrência limitada e volume explícito.
+  // Atende os dois cenários de volume com o MESMO caminho de código:
+  //   C4B (rajada)     pacer === null  → nenhuma espera entre mensagens
+  //   C4C (cadenciado) pacer !== null  → espera o instante nominal do agendador
+  // O caminho dos cenários históricos C1–C5 (rateTicker), abaixo, permanece
+  // exatamente como estava e não enxerga nada disto.
   if (burst) {
-    console.log(`[pubsub:publisher] rajada — ${count} msgs, até ${burstConcurrency} em voo`);
+    console.log(
+      pacer
+        ? `[pubsub:publisher] cadenciado — ${count} msgs, até ${burstConcurrency} em voo, cadência global ${pacer.nominalRatePerSecond} msg/s`
+        : `[pubsub:publisher] rajada — ${count} msgs, até ${burstConcurrency} em voo`,
+    );
     const r = await runBounded(count, burstConcurrency, async (i) => {
+      // Cadência ANTES de qualquer marco: a espera do agendador não pode entrar
+      // na janela de emissão nem deslocar firstSendStartedAt da primeira
+      // mensagem. A definição dos marcos permanece a mesma do C4B.
+      if (pacer) {
+        const cad = await pacer.acquire();
+        if (cad === 'portao-fechado') return;
+      }
+      if (gate && !gate.aberto) return;
       const payload = buildPayload(i);
       if (marks) {
         marks.observePayload(payload);
@@ -65,7 +84,7 @@ export async function publish(client, channel, count, opts = {}) {
       });
     }
 
-    console.log(`[pubsub:publisher] rajada concluída — ${sent} confirmadas pelo Redis`);
+    console.log(`[pubsub:publisher] ${pacer ? 'emissão cadenciada' : 'rajada'} concluída — ${sent} confirmadas pelo Redis | ocupação máxima de slots: ${r.maxOcupados}/${r.limite}`);
     return sent;
   }
 

@@ -1,0 +1,19 @@
+{
+  "id": "c4c-cadenciado-piloto",
+  "name": "C4C — Cadenciado pareado (piloto reduzido)",
+  "description": "Piloto de validacao do mecanismo de cadencia: mesmo payload, mesma topologia e mesmo volume do piloto do C4B, com a cadencia de 1000 msg/s agregada ativa. Serve para verificar a taxa observada, a concorrencia limitada, os marcos, a reconciliacao e os criterios de encerramento. NAO produz resultado para a monografia.",
+  "model": "both",
+  "pattern": "paced",
+  "cadenceRatePerSecond": 1000,
+  "messages": 1000,
+  "messageSize": 10240,
+  "producers": 3,
+  "consumers": 3,
+  "subscribers": 3,
+  "burstConcurrency": 32,
+  "burstReadBatch": 100,
+  "drainTimeoutMs": 60000,
+  "postEmissionQuietMs": 2000,
+  "simulateFailure": false,
+  "legDeadlineMs": 90000
+}

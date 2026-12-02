@@ -1,0 +1,19 @@
+{
+  "id": "c4c-cadenciado-pareado",
+  "name": "C4C — Cadenciado pareado ao C4B (configuração oficial, NÃO executada no piloto)",
+  "description": "Controle experimental do C4B. Mesma orquestracao de volume, mesmo volume, payload, topologia, concorrencia maxima, lote de leitura, criterios de conclusao, reconciliacao, timeout de drenagem e prazo de perna. A UNICA diferenca e a cadencia artificial de 1000 msg/s AGREGADA entre os emissores. Nao usa rate nem duration: o campo cadenceRatePerSecond e distinto de rate justamente para nao participar da derivacao de volume nem do rateTicker dos cenarios historicos.",
+  "model": "both",
+  "pattern": "paced",
+  "cadenceRatePerSecond": 1000,
+  "messages": 100000,
+  "messageSize": 10240,
+  "producers": 3,
+  "consumers": 3,
+  "subscribers": 3,
+  "burstConcurrency": 32,
+  "burstReadBatch": 100,
+  "drainTimeoutMs": 180000,
+  "postEmissionQuietMs": 5000,
+  "simulateFailure": false,
+  "legDeadlineMs": 600000
+}

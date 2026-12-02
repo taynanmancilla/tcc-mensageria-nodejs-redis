@@ -3,6 +3,7 @@ import { performance } from 'node:perf_hooks';
 import { connect, getClient } from '../common/redis.js';
 import { startMetricsServer, messageLatency, messagesReceived, messagesRedelivered, messagesSent, messagesLost, messagesDuplicate, messagesDeliveredUnprocessed, messagesUnreconciled } from '../common/metrics.js';
 import { Ledger, buildRunId, reconcileP2P, reconcilePubSub } from '../common/dedup.js';
+import { GlobalPacer, usaOrquestracaoDeVolume, resolveCadence, formatCadence } from './pacer.js';
 import {
   createQueueMetrics,
   measureRedisClockOffset,
@@ -113,7 +114,12 @@ export async function runScenario(scenarioId) {
 
   const { id, name, model, rate, duration, messageSize } = scenario;
   const runId = buildRunId();
-  const isBurst = scenario.pattern === 'burst';
+  // C4B (rajada) e C4C (cadenciado) compartilham a MESMA orquestração de
+  // volume. A única diferença é a cadência, resolvida logo abaixo.
+  const isBurst = usaOrquestracaoDeVolume(scenario);
+  // Lança se a configuração for contraditória (ex.: pattern 'burst' com
+  // cadência declarada). Falhar aqui é melhor que rodar o controle errado.
+  const cadencia = resolveCadence(scenario);
   // Em rajada o volume é explícito e INDEPENDENTE da duração. Os cenários
   // históricos não têm o campo `messages`, então continuam derivando de
   // rate × duration exatamente como antes.
@@ -126,7 +132,13 @@ export async function runScenario(scenarioId) {
   console.log(sep);
   console.log(`Cenário:     ${id}`);
   if (isBurst) {
-    console.log(`Padrão:      rajada (sem intervalo artificial, concorrência limitada)`);
+    if (cadencia) {
+      console.log(`Padrão:      cadenciado (controle pareado à rajada, concorrência limitada)`);
+      console.log(`Cadência:    ${cadencia.ratePerSecond} msg/s AGREGADO entre todos os emissores`);
+      console.log(`             (intervalo nominal ${(1000 / cadencia.ratePerSecond).toFixed(3)} ms | emissão nominal ~${(totalMessages / cadencia.ratePerSecond).toFixed(0)}s)`);
+    } else {
+      console.log(`Padrão:      rajada (sem intervalo artificial, concorrência limitada)`);
+    }
     console.log(`Concorrência:${String(scenario.burstConcurrency ?? DEFAULT_BURST_CONCURRENCY).padStart(4)} envios em voo por emissor`);
   } else {
     console.log(`Rate:        ${rate} msg/s`);
@@ -152,13 +164,13 @@ export async function runScenario(scenarioId) {
 
   if (model === 'p2p' || model === 'both') {
     results.p2p = isBurst
-      ? await runP2PBurst(client, scenario, { totalMessages, runId, diagnostics })
+      ? await runP2PBurst(client, scenario, { totalMessages, runId, diagnostics, cadencia })
       : await runP2P(client, scenario, { totalMessages, timeoutMs, runId });
   }
 
   if (model === 'pubsub' || model === 'both') {
     results.pubsub = isBurst
-      ? await runPubSubBurst(client, scenario, { totalMessages, runId, diagnostics })
+      ? await runPubSubBurst(client, scenario, { totalMessages, runId, diagnostics, cadencia })
       : await runPubSub(client, scenario, { totalMessages, timeoutMs, runId });
   }
 
@@ -831,11 +843,27 @@ async function runBurstWorker(client, streamName, groupName, workerName, scenari
           if (firstProcessing) {
             recordInitialQueueTime(queueMetrics, id, processingStartMs);
           }
-          await workerClient.xAck(streamName, groupName, id);
 
+          // A mensagem JÁ foi processada neste ponto. O contador do worker é
+          // incrementado aqui, junto com messagesReceived e com o registro no
+          // ledger, e ANTES do XACK.
+          //
+          // Por quê: o XACK é um `await`, ou seja, um ponto de suspensão. Com o
+          // incremento depois dele, uma interrupção da perna (prazo esgotado,
+          // conexão destruída) fazia o XACK rejeitar e a mensagem contava no
+          // ledger mas não no retorno do worker — era a origem da divergência
+          // "570 processadas no cabeçalho × 571 IDs únicos na reconciliação".
+          // Em corrida concluída os dois números já coincidiam; a correção não
+          // altera nenhum resultado conclusivo nem a semântica dos contadores.
+          //
+          // O XACK continua depois do registro, de propósito: processar sem
+          // confirmar é exatamente o caminho que gera reentrega e reprocessamento
+          // — o fenômeno que a Etapa 1 mede.
           if (receptionMarks) receptionMarks.mark();
           processadas++;
           state.processed++;
+
+          await workerClient.xAck(streamName, groupName, id);
         }
       }
     }
@@ -855,7 +883,7 @@ async function runBurstWorker(client, streamName, groupName, workerName, scenari
   return processadas;
 }
 
-async function runP2PBurst(client, scenario, { totalMessages, runId, diagnostics }) {
+async function runP2PBurst(client, scenario, { totalMessages, runId, diagnostics, cadencia = null }) {
   const { id, messageSize } = scenario;
   const numProducers = scenario.producers ?? 1;
   const numConsumers = scenario.consumers ?? 1;
@@ -878,6 +906,13 @@ async function runP2PBurst(client, scenario, { totalMessages, runId, diagnostics
   setLegSupervisor(perna);
   perna.armar();
 
+  // UM agendador para TODOS os produtores desta perna. A taxa nominal é do
+  // agregado: compartilhar a instância é o que impede que ela seja multiplicada
+  // pelo número de emissores.
+  const pacer = cadencia
+    ? new GlobalPacer({ nominalRatePerSecond: cadencia.ratePerSecond, gate: perna })
+    : null;
+
   const state = { processed: 0, stop: false, deadlineAt: Infinity, falhas: [], gate: perna };
   let workerTasks = [];
   let workerNames = [];
@@ -888,7 +923,8 @@ async function runP2PBurst(client, scenario, { totalMessages, runId, diagnostics
   let incertasEmissao = 0;
   let ctrl = null;
 
-  console.log(`\n[P2P] RAJADA — ${totalMessages} msgs | ${numProducers} producer(es), até ${concurrency} em voo cada → ${numConsumers} worker(s)`);
+  console.log(`\n[P2P] ${pacer ? 'CADENCIADO' : 'RAJADA'} — ${totalMessages} msgs | ${numProducers} producer(es), até ${concurrency} em voo cada → ${numConsumers} worker(s)`);
+  if (pacer) console.log(`[P2P] cadência global: ${pacer.nominalRatePerSecond} msg/s no agregado dos ${numProducers} produtor(es) — intervalo nominal ${pacer.intervalMs.toFixed(3)} ms`);
   console.log(`[P2P] prazo da perna: ${(legDeadlineMs / 1000).toFixed(0)}s (cobre preparação, emissão, drenagem e encerramento)`);
   const wallStart = Date.now();
 
@@ -926,6 +962,7 @@ async function runP2PBurst(client, scenario, { totalMessages, runId, diagnostics
           return await produce(producerClient, stream, producerCounts[i], {
             scenario: id, messageSize, runId, emitterId: name,
             burst: true, burstConcurrency: concurrency, marks: emission, gate: perna,
+            pacer,
           });
         } finally {
           await encerrarCliente(producerClient, conn, { graceMs: 1000 });
@@ -1011,7 +1048,8 @@ async function runP2PBurst(client, scenario, { totalMessages, runId, diagnostics
       : null,
     queueTime: summarizeQueueMetrics(queueMetrics),
     burst: {
-      pattern: 'burst',
+      pattern: pacer ? 'paced' : 'burst',
+      cadencia: pacer ? pacer.snapshot() : null,
       concurrency,
       readBatch,
       drainTimeoutMs,
@@ -1030,7 +1068,7 @@ async function runP2PBurst(client, scenario, { totalMessages, runId, diagnostics
   };
 }
 
-async function runPubSubBurst(client, scenario, { totalMessages, runId, diagnostics }) {
+async function runPubSubBurst(client, scenario, { totalMessages, runId, diagnostics, cadencia = null }) {
   const { id, messageSize } = scenario;
   const numPublishers = scenario.producers ?? 1;
   const numSubscribers = scenario.subscribers ?? 1;
@@ -1043,6 +1081,11 @@ async function runPubSubBurst(client, scenario, { totalMessages, runId, diagnost
   const perna = new LegSupervisor({ nome: `pubsub:${id}`, model: 'pubsub', scenario: id, deadlineMs: legDeadlineMs, diagnostics });
   setLegSupervisor(perna);
   perna.armar();
+
+  // Mesma construção da perna P2P: um agendador para todos os publicadores.
+  const pacer = cadencia
+    ? new GlobalPacer({ nominalRatePerSecond: cadencia.ratePerSecond, gate: perna })
+    : null;
 
   const assinantes = Array.from({ length: numSubscribers }, (_, i) => {
     const name = `subscriber-${i + 1}`;
@@ -1067,7 +1110,8 @@ async function runPubSubBurst(client, scenario, { totalMessages, runId, diagnost
   let numsubFinal = null;
   let ctrl = null;
 
-  console.log(`\n[Pub/Sub] RAJADA — ${totalMessages} msgs | ${numPublishers} publisher(es), até ${concurrency} em voo cada → ${numSubscribers} subscriber(s)`);
+  console.log(`\n[Pub/Sub] ${pacer ? 'CADENCIADO' : 'RAJADA'} — ${totalMessages} msgs | ${numPublishers} publisher(es), até ${concurrency} em voo cada → ${numSubscribers} subscriber(s)`);
+  if (pacer) console.log(`[Pub/Sub] cadência global: ${pacer.nominalRatePerSecond} msg/s no agregado dos ${numPublishers} publicador(es) — intervalo nominal ${pacer.intervalMs.toFixed(3)} ms`);
   console.log(`[Pub/Sub] prazo da perna: ${(legDeadlineMs / 1000).toFixed(0)}s (cobre preparação, emissão, observação e encerramento)`);
   const wallStart = Date.now();
 
@@ -1103,6 +1147,7 @@ async function runPubSubBurst(client, scenario, { totalMessages, runId, diagnost
           return await publish(publisherClient, channel, publisherCounts[i], {
             scenario: id, messageSize, runId, emitterId: name,
             burst: true, burstConcurrency: concurrency, marks: emission, gate: perna,
+            pacer,
           });
         } finally {
           await encerrarCliente(publisherClient, conn, { graceMs: 1000 });
@@ -1194,7 +1239,8 @@ async function runPubSubBurst(client, scenario, { totalMessages, runId, diagnost
       ? `${contabilidade.desconhecidas} operação(ões) de resultado DESCONHECIDO — a reconciliação abaixo NÃO é exata`
       : null,
     burst: {
-      pattern: 'burst',
+      pattern: pacer ? 'paced' : 'burst',
+      cadencia: pacer ? pacer.snapshot() : null,
       concurrency,
       drainTimeoutMs,
       quietMs,
@@ -1231,9 +1277,30 @@ export function printBurst(r) {
 
   const c = b.contabilidade;
 
-  console.log('         --- rajada ---');
+  const cad = b.cadencia ?? null;
+  console.log(`         --- ${cad ? 'cadenciado' : 'rajada'} ---`);
   console.log(`         status da perna: ${b.falhas && b.falhas.length > 0 ? 'INTERROMPIDA' : 'concluída'} | fase final: ${b.fase}`);
   console.log(`         concorrência: até ${b.concurrency} envios em voo por emissor${b.readBatch ? ` | leitura em lotes de ${b.readBatch}` : ''}`);
+  if (e.maxInFlight !== undefined && e.maxInFlight !== null) {
+    console.log(`           máximo observado em voo no Redis (agregado dos emissores): ${e.maxInFlight}`);
+  }
+
+  if (cad) {
+    console.log(`         cadência global (agregada entre os emissores):`);
+    console.log(`           ${formatCadence(cad)}`);
+    console.log(`           liberações: ${cad.tickets} | atrasadas: ${cad.atrasados}${cad.fracaoAtrasada === null ? '' : ` (${(cad.fracaoAtrasada * 100).toFixed(1)}%)`}`);
+    console.log(`           atraso médio ${cad.atrasoMedioMs === null ? '—' : `${cad.atrasoMedioMs.toFixed(3)} ms`} | máximo ${cad.atrasoMaxMs === null ? '—' : `${cad.atrasoMaxMs.toFixed(1)} ms`}`);
+    console.log(`           rereservas após pausa do event loop: ${cad.rereservas} | tempo de atraso DESCARTADO (nunca compensado): ${cad.tempoDescartadoMs.toFixed(1)} ms`);
+    if (cad.bloqueadosPeloPortao > 0) {
+      console.log(`           liberações recusadas com a perna já encerrada: ${cad.bloqueadosPeloPortao}`);
+    }
+    if (cad.sustentou === false) {
+      console.log(`           *** CADÊNCIA NÃO SUSTENTADA: desvio ${(cad.relativeDeviation * 100).toFixed(2)}% excede a tolerância de ${(cad.tolerance * 100).toFixed(0)}% ***`);
+      console.log(`           *** a taxa observada não é a nominal — o controle não impôs a cadência pedida ***`);
+    } else if (cad.sustentou === true) {
+      console.log(`           cadência sustentada dentro da tolerância de ${(cad.tolerance * 100).toFixed(0)}%`);
+    }
+  }
   console.log(`         payload serializado: ${e.payloadBytesFirst} bytes (exato na 1ª: ${e.payloadBytesExactFirst}) | mín ${e.payloadBytesMin} | máx ${e.payloadBytesMax}`);
 
   if (c) {
